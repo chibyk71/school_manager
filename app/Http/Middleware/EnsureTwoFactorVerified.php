@@ -10,9 +10,17 @@ use Symfony\Component\HttpFoundation\Response;
  * Blocks unrestricted workspace access until MFA challenge succeeds for the session.
  *
  * Accounts without MFA enabled pass through. When MFA is enabled, access is allowed
- * only if the session has completed the challenge (auth.2fa_confirmed_at) or — when
- * two-factor.safe_devices.enabled — the request presents a valid safe device via
- * User::isSafeDevice(). The Auth2FA facade does not provide safe-device cookie helpers.
+ * only if the session has completed a real challenge (auth.2fa_confirmed_at) or —
+ * when two-factor.safe_devices.enabled — the request presents a valid safe device.
+ *
+ * Security invariant (forced password change):
+ * Safe-device trust may write auth.2fa_confirmed_at for ordinary workspace access.
+ * It MUST NOT write or satisfy auth.force_change_mfa_proof_at. That dedicated,
+ * purpose-bound marker is set only by TwoFactorController::verify after a successful
+ * TOTP/recovery challenge while force_password_change is true.
+ *
+ * Forced-password routes are intentionally NOT exempt here: MFA (when enabled) must
+ * complete before the restricted password-change screen is entered.
  */
 class EnsureTwoFactorVerified
 {
@@ -24,20 +32,13 @@ class EnsureTwoFactorVerified
             return $next($request);
         }
 
+        // Real challenge confirmation for this session (set by TwoFactorController::verify only).
         if ($request->session()->get('auth.2fa_confirmed_at')) {
             return $next($request);
         }
 
-        // Safe-device bypass only when explicitly enabled in package config.
-        if ((bool) config('two-factor.safe_devices.enabled', false)
-            && method_exists($user, 'isSafeDevice')
-            && $user->isSafeDevice($request)) {
-            // Mark session confirmed so subsequent requests skip re-check cost.
-            $request->session()->put('auth.2fa_confirmed_at', time());
-
-            return $next($request);
-        }
-
+        // Challenge and management routes must remain reachable without a prior marker.
+        // Forced-password routes are deliberately excluded: user must complete MFA first.
         if ($request->routeIs([
             '2fa.challenge',
             '2fa.verify',
@@ -45,9 +46,17 @@ class EnsureTwoFactorVerified
             '2fa.confirm',
             '2fa.disable',
             'logout',
-            'password.force.edit',
-            'password.force.update',
         ])) {
+            return $next($request);
+        }
+
+        // Safe-device bypass for ordinary workspace routes only.
+        // Does NOT grant auth.force_change_mfa_proof_at (forced-change proof).
+        if ((bool) config('two-factor.safe_devices.enabled', false)
+            && method_exists($user, 'isSafeDevice')
+            && $user->isSafeDevice($request)) {
+            $request->session()->put('auth.2fa_confirmed_at', time());
+
             return $next($request);
         }
 
