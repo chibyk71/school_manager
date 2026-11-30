@@ -190,7 +190,7 @@ class PersonAuthenticationR13VerificationTest extends TestCase
         $user = $this->mkUser('sess_reg', fc: true);
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->actingAs($user);
-        $this->session(['auth.email_otp_confirmed_at' => time()]);
+        $this->session(['auth.force_change_email_otp_at' => time()]);
         $old = session()->getId();
         $this->put('/password/force', [
             'password' => 'newSessionPass1!', 'password_confirmation' => 'newSessionPass1!',
@@ -204,7 +204,7 @@ class PersonAuthenticationR13VerificationTest extends TestCase
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->assertTrue($user->requiresPasswordChange());
         $this->actingAs($user->fresh());
-        session()->put('auth.email_otp_confirmed_at', time());
+        session()->put('auth.force_change_email_otp_at', time());
         $response = $this->withoutExceptionHandling()->put('/password/force', [
             'password' => 'newSessionPass2!', 'password_confirmation' => 'newSessionPass2!',
         ]);
@@ -217,7 +217,7 @@ class PersonAuthenticationR13VerificationTest extends TestCase
         $user = $this->mkUser('sess_keep', fc: true);
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->actingAs($user);
-        $this->session(['auth.email_otp_confirmed_at' => time()]);
+        $this->session(['auth.force_change_email_otp_at' => time()]);
         $this->put('/password/force', [
             'password' => 'newSessionPass3!', 'password_confirmation' => 'newSessionPass3!',
         ]);
