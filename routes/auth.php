@@ -7,6 +7,7 @@ use App\Http\Controllers\Auth\{
     EmailVerificationPromptController,
     ForcedPasswordChangeController,
     NewPasswordController,
+    OfflinePasswordRecoveryController,
     PasswordController,
     PasswordResetLinkController,
     RegisteredUserController,
@@ -42,56 +43,53 @@ Route::middleware('guest')->group(function () {
         ->name('login');
     Route::post('login', [AuthenticatedSessionController::class, 'store']);
 
-    // Forgot Password – Request OTP (email / SMS)
+    // Password Reset (request + reset)
     Route::get('forgot-password', [PasswordResetLinkController::class, 'create'])
         ->name('password.request');
     Route::post('forgot-password', [PasswordResetLinkController::class, 'store'])
-        ->name('password.email'); // kept name for Laravel Fortify compatibility
+        ->name('password.email');
 
-    // Reset Password – Enter OTP + new password
     Route::get('reset-password/{token}', [NewPasswordController::class, 'create'])
         ->name('password.reset');
     Route::post('reset-password', [NewPasswordController::class, 'store'])
         ->name('password.store');
 });
-Route::middleware('auth')->group(function () {
-});
+
 /*
 |--------------------------------------------------------------------------
 | Authenticated Routes
 |--------------------------------------------------------------------------
 */
 Route::middleware('auth')->group(function () {
-
-    // ── Email Verification (OTP version) ─────────────────────────────────
+    // Email Verification (OTP version)
     Route::get('verify-email', EmailVerificationPromptController::class)
-        ->name('verification.notice');                    // /verify-email → VerifyEmail.vue
+        ->name('verification.notice');
 
     // Resend OTP
     Route::post('email/verification-notification', [EmailVerificationNotificationController::class, 'store'])
         ->middleware('throttle:6,1')
         ->name('verification.send');
 
-    // Submit OTP (new route – this was missing!)
+    // Submit OTP
     Route::post('verify-email', [VerifyEmailController::class, '__invoke'])
         ->middleware('throttle:10,1')
-        ->name('verification.verify');                    // POST /verify-email → OTP submit
+        ->name('verification.verify');
 
-    // Old signed URL fallback (still supported by Laravel)
+    // Old signed URL fallback
     Route::get('verify-email/{id}/{hash}', VerifyEmailController::class)
         ->middleware(['signed', 'throttle:6,1'])
         ->name('verification.verify.link');
 
-    // ── Password Confirmation (for sensitive actions) ─────────────────────
+    // Password Confirmation
     Route::get('confirm-password', [ConfirmablePasswordController::class, 'show'])
         ->name('password.confirm');
     Route::post('confirm-password', [ConfirmablePasswordController::class, 'store']);
 
-    // ── Change Password (from profile/settings) ───────────────────────────
+    // Change Password
     Route::put('password', [PasswordController::class, 'update'])
         ->name('password.update');
 
-    // Restricted forced password change (no role/school required)
+    // Restricted forced password change
     Route::get('password/force', [ForcedPasswordChangeController::class, 'edit'])
         ->name('password.force.edit');
     Route::put('password/force', [ForcedPasswordChangeController::class, 'update'])
@@ -107,9 +105,6 @@ Route::middleware('auth')->group(function () {
     Route::get('/2fa/challenge', [TwoFactorController::class, 'challenge'])->name('2fa.challenge');
     Route::post('/2fa/verify', [TwoFactorController::class, 'verify'])->middleware('throttle:10,1')->name('2fa.verify');
 
-
-    // ── Logout ────────────────────────────────────────────────────────────────
-    
     Route::get('password/offline-recovery/requests', [OfflinePasswordRecoveryController::class, 'index'])
         ->name('password.offline.index');
     Route::post('password/offline-recovery/{passwordRecoveryRequest}/approve', [OfflinePasswordRecoveryController::class, 'approve'])
@@ -118,12 +113,10 @@ Route::middleware('auth')->group(function () {
         ->name('password.offline.reject');
 
     Route::post('logout', [AuthenticatedSessionController::class, 'destroy'])
-        ->name('logout');                     // POST is safer & matches Inertia default
+        ->name('logout');
 
-    // Two-Factor Authentication Challenge
+    // Two-Factor Authentication enrollment/management
     Route::get('/2fa/enable', [TwoFactorController::class, 'enable'])->name('2fa.enable');
     Route::post('/2fa/confirm', [TwoFactorController::class, 'confirm'])->name('2fa.confirm');
     Route::post('/2fa/disable', [TwoFactorController::class, 'disable'])->name('2fa.disable');
 });
-
-
