@@ -9,6 +9,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rules\Password;
+use App\Services\Auth\SessionRevocationService;
 use Illuminate\Validation\ValidationException;
 use Spatie\Activitylog\Traits\LogsActivity;
 
@@ -90,6 +91,12 @@ class PasswordController extends Controller
                 ->causedBy($user)
                 ->withProperties(['school_id' => $school?->id])
                 ->log('Password updated successfully');
+
+            // Voluntary change: keep current session; revoke other sessions/tokens.
+            app(SessionRevocationService::class)->revokeOtherSessionsAndTokens(
+                $user,
+                $request->session()->getId()
+            );
 
             // Clear rate limiter
             $this->clearAttempts($throttleKey);

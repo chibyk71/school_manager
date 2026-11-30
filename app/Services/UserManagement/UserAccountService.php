@@ -291,37 +291,32 @@ class UserAccountService
     }
 
     /**
-     * Admin/service password reset: sets a new credential and requires change on next login.
-     * Does not dispatch AuthenticationAccountCreated.
+     * Administrator requires the account holder to change their password.
      *
-     * Security: Must not generate or return temporary passwords.
-     * The account is flagged for forced password change; the user establishes
-     * their own credential via the forced-password-change flow (MFA/OTP-gated).
+     * Approved semantics: set force_password_change only. Do NOT generate, assign,
+     * or return a temporary password. The existing credential remains valid so the
+     * holder can authenticate and enter the restricted forced-change flow
+     * (MFA / purpose-bound email OTP gated). Offline recovery is a separate workflow.
      *
+     * @param  string|null  $newPassword  Ignored (kept for call-site compatibility).
      * @return User The updated account (no credential material returned).
      */
     public function resetPassword(User $account, ?string $newPassword = null, bool $notify = false): User
     {
-        // A random placeholder is set so the model always has a non-null password hash.
-        // The user must complete the forced-password-change flow before accessing the workspace.
-        $plain = $newPassword ?: \Illuminate\Support\Str::random(32);
-        if (strlen($plain) < 8) {
-            throw ValidationException::withMessages([
-                'password' => 'Password must be at least 8 characters.',
-            ]);
+        if ($newPassword !== null) {
+            \Illuminate\Support\Facades\Log::warning(
+                'UserAccountService::resetPassword received a newPassword argument; ignoring per admin force-flag-only policy.',
+                ['account_id' => $account->id]
+            );
         }
 
-        // Admin credential reset: never bypass activation semantics.
-        // Provisioned accounts remain Provisioned; Active accounts stay Active.
-        // Always require password change on next login.
+        // Preserve existing password hash. Flag only.
         $account->forceFill([
-            'password' => $plain,
             'force_password_change' => true,
         ])->save();
 
         if ($notify) {
-            // Notification must not contain the password.
-            // The recipient uses the standard forgot-password flow to set their own credential.
+            // Notification must not contain any password material.
             try {
                 \Illuminate\Support\Facades\Notification::route('mail', $account->profile?->email)
                     ->notify(new \App\Notifications\AdminResetPasswordNotification());
@@ -331,6 +326,14 @@ class UserAccountService
         }
 
         return $account->refresh();
+    }
+
+    /**
+     * Alias clarifying intent for callers that only require a password change.
+     */
+    public function requirePasswordChange(User $account, bool $notify = false): User
+    {
+        return $this->resetPassword($account, null, $notify);
     }
 
 

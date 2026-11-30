@@ -845,19 +845,18 @@ class ProfileController extends Controller
                 ->with('status', 'Use the account password form to change your password while signed in.');
         }
 
-        // Administrator-initiated temporary credential reset.
-        $plain = $service->resetPassword($profile->user, null, true);
+        // Administrator requires password change: flag only — no temporary credential.
+        $service->requirePasswordChange($profile->user, true);
 
         activity()
             ->performedOn($profile->user)
             ->causedBy(auth()->user())
             ->withProperties(['profile_id' => $profile->id])
-            ->log('Administrator reset authentication password');
+            ->log('Administrator required password change');
 
         return redirect()
             ->back()
-            ->with('success', 'A temporary password was generated and the account must change it on next login.')
-            ->with('temp_password', $plain);
+            ->with('success', 'The account must change its password on next login. No temporary password was issued.');
     }
 
 

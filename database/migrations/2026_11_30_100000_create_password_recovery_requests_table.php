@@ -18,7 +18,7 @@ return new class extends Migration
             $table->uuid('id')->primary();
             $table->foreignUuid('user_id')->constrained('users')->cascadeOnDelete();
             $table->foreignUuid('school_id')->constrained('schools')->cascadeOnDelete();
-            $table->string('status', 32)->default('pending');
+            $table->string('status', 32)->default('pending'); // pending|approved|rejected|redeemed|expired
             $table->timestamp('initiated_at');
             $table->foreignUuid('first_approver_id')->nullable()->constrained('users')->nullOnDelete();
             $table->foreignUuid('second_approver_id')->nullable()->constrained('users')->nullOnDelete();
