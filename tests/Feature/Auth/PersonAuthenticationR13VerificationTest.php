@@ -187,10 +187,11 @@ class PersonAuthenticationR13VerificationTest extends TestCase
 
     public function test_forced_password_change_regenerates_session(): void
     {
-        $user = $this->mkUser('sess_reg', fc: true);
+        // ProfileFactory email is optional — force-change requires a filled primary email.
+        $user = $this->mkUser('sess_reg', e: 'sess-reg@test.com', fc: true);
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->actingAs($user);
-        $this->session(['auth.force_change_email_otp_at' => time()]);
+        $this->withSession(['auth.force_change_email_otp_at' => time()]);
         $old = session()->getId();
         $this->put('/password/force', [
             'password' => 'newSessionPass1!', 'password_confirmation' => 'newSessionPass1!',
@@ -200,24 +201,31 @@ class PersonAuthenticationR13VerificationTest extends TestCase
 
     public function test_forced_password_change_clears_force_flag(): void
     {
-        $user = $this->mkUser('flag_clr', fc: true);
+        // Explicit email: ProfileFactory uses fake()->optional()->safeEmail() and can be null.
+        // Session proof must ride on the HTTP request bag (withSession), not session()->put alone.
+        $user = $this->mkUser('flag_clr', e: 'flag-clr@test.com', fc: true);
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->assertTrue($user->requiresPasswordChange());
-        $this->actingAs($user->fresh());
-        session()->put('auth.force_change_email_otp_at', time());
-        $response = $this->withoutExceptionHandling()->put('/password/force', [
-            'password' => 'newSessionPass2!', 'password_confirmation' => 'newSessionPass2!',
-        ]);
+        $this->assertNotEmpty($user->fresh()->profile?->email);
+
+        $this->actingAs($user->fresh())
+            ->withSession(['auth.force_change_email_otp_at' => time()])
+            ->withoutExceptionHandling()
+            ->put('/password/force', [
+                'password' => 'newSessionPass2!',
+                'password_confirmation' => 'newSessionPass2!',
+            ]);
+
         $user->refresh();
         $this->assertFalse($user->requiresPasswordChange());
     }
 
     public function test_force_change_current_session_preserved(): void
     {
-        $user = $this->mkUser('sess_keep', fc: true);
+        $user = $this->mkUser('sess_keep', e: 'sess-keep@test.com', fc: true);
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->actingAs($user);
-        $this->session(['auth.force_change_email_otp_at' => time()]);
+        $this->withSession(['auth.force_change_email_otp_at' => time()]);
         $this->put('/password/force', [
             'password' => 'newSessionPass3!', 'password_confirmation' => 'newSessionPass3!',
         ]);
