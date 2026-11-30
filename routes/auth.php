@@ -21,6 +21,16 @@ use Illuminate\Support\Facades\Route;
 |--------------------------------------------------------------------------
 */
 Route::middleware('guest')->group(function () {
+    // Offline identity-verified recovery (public initiate + redeem; non-enumerating)
+    Route::post('password/offline-recovery', [OfflinePasswordRecoveryController::class, 'initiate'])
+        ->middleware('throttle:6,1')
+        ->name('password.offline.initiate');
+    Route::get('password/offline-recovery/redeem', [OfflinePasswordRecoveryController::class, 'redeemForm'])
+        ->name('password.offline.redeem.form');
+    Route::post('password/offline-recovery/redeem', [OfflinePasswordRecoveryController::class, 'redeem'])
+        ->middleware('throttle:6,1')
+        ->name('password.offline.redeem');
+
 
     // Register
     Route::get('register', [RegisteredUserController::class, 'create'])
@@ -86,9 +96,27 @@ Route::middleware('auth')->group(function () {
         ->name('password.force.edit');
     Route::put('password/force', [ForcedPasswordChangeController::class, 'update'])
         ->name('password.force.update');
+    Route::post('password/force/otp/send', [ForcedPasswordChangeController::class, 'sendEmailOtp'])
+        ->middleware('throttle:6,1')
+        ->name('password.force.otp.send');
+    Route::post('password/force/otp/verify', [ForcedPasswordChangeController::class, 'verifyEmailOtp'])
+        ->middleware('throttle:10,1')
+        ->name('password.force.otp.verify');
+
+    // MFA challenge requires an authenticated session (including force-password state).
+    Route::get('/2fa/challenge', [TwoFactorController::class, 'challenge'])->name('2fa.challenge');
+    Route::post('/2fa/verify', [TwoFactorController::class, 'verify'])->middleware('throttle:10,1')->name('2fa.verify');
 
 
     // ── Logout ────────────────────────────────────────────────────────────────
+    
+    Route::get('password/offline-recovery/requests', [OfflinePasswordRecoveryController::class, 'index'])
+        ->name('password.offline.index');
+    Route::post('password/offline-recovery/{passwordRecoveryRequest}/approve', [OfflinePasswordRecoveryController::class, 'approve'])
+        ->name('password.offline.approve');
+    Route::post('password/offline-recovery/{passwordRecoveryRequest}/reject', [OfflinePasswordRecoveryController::class, 'reject'])
+        ->name('password.offline.reject');
+
     Route::post('logout', [AuthenticatedSessionController::class, 'destroy'])
         ->name('logout');                     // POST is safer & matches Inertia default
 
@@ -98,7 +126,4 @@ Route::middleware('auth')->group(function () {
     Route::post('/2fa/disable', [TwoFactorController::class, 'disable'])->name('2fa.disable');
 });
 
-
-Route::get('/2fa/challenge', [TwoFactorController::class, 'challenge'])->name('2fa.challenge');
-Route::post('/2fa/verify', [TwoFactorController::class, 'verify'])->middleware('throttle:10,1')->name('2fa.verify');
 

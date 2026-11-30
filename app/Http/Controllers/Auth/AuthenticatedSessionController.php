@@ -63,6 +63,8 @@ class AuthenticatedSessionController extends Controller
             $request->session()->regenerate();
             // New session must re-confirm MFA
             $request->session()->forget('auth.2fa_confirmed_at');
+            $request->session()->forget('auth.force_change_mfa_proof_at');
+            $request->session()->forget('auth.force_change_email_otp_at');
 
             $user = Auth::user();
 
@@ -75,6 +77,21 @@ class AuthenticatedSessionController extends Controller
                 ])
                 ->log('User logged in');
 
+            // Approved sequence: password auth → MFA (when enabled) → forced password change.
+            // Never enter password.force.* before MFA is satisfied for MFA-enabled accounts.
+            if (method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled()) {
+                if ($request->expectsJson()) {
+                    return response()->json([
+                        'message' => 'Two-factor authentication required.',
+                        'two_factor_required' => true,
+                        'force_password_change' => $user->requiresPasswordChange(),
+                        'redirect' => route('2fa.challenge'),
+                    ], 200);
+                }
+
+                return redirect()->route('2fa.challenge');
+            }
+
             if ($user->requiresPasswordChange()) {
                 if ($request->expectsJson()) {
                     return response()->json([
@@ -85,18 +102,6 @@ class AuthenticatedSessionController extends Controller
                 }
 
                 return redirect()->route('password.force.edit');
-            }
-
-            if (method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled()) {
-                if ($request->expectsJson()) {
-                    return response()->json([
-                        'message' => 'Two-factor authentication required.',
-                        'two_factor_required' => true,
-                        'redirect' => route('2fa.challenge'),
-                    ], 200);
-                }
-
-                return redirect()->route('2fa.challenge');
             }
 
             // Optionally seed active school from membership if none is selected yet.

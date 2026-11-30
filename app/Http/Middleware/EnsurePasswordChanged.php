@@ -9,6 +9,12 @@ use Symfony\Component\HttpFoundation\Response;
 /**
  * Backend enforcement: Active accounts with force_password_change must complete
  * the restricted password-change flow before accessing normal workspace routes.
+ *
+ * Ordering invariant: EnsureTwoFactorVerified runs before this middleware so that
+ * when MFA is enabled the user completes the challenge first, then enters this
+ * restricted flow. MFA challenge routes remain allowlisted here so a user who
+ * still has force_password_change can finish 2FA before being redirected to
+ * password.force.edit.
  */
 class EnsurePasswordChanged
 {
@@ -23,6 +29,8 @@ class EnsurePasswordChanged
         if ($request->routeIs([
             'password.force.edit',
             'password.force.update',
+            'password.force.otp.send',
+            'password.force.otp.verify',
             'logout',
             'two-factor.*',
             '2fa.*',

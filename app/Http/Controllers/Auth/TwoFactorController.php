@@ -177,9 +177,21 @@ class TwoFactorController extends Controller
         RateLimiter::clear($throttleKey);
         $request->session()->put('auth.2fa_confirmed_at', time());
 
+        // Purpose-bound proof for mandatory password replacement.
+        // Only a successful challenge (this path) may set this marker — never safe-device trust.
+        if (method_exists($user, 'requiresPasswordChange') && $user->requiresPasswordChange()) {
+            $request->session()->put('auth.force_change_mfa_proof_at', time());
+        }
+
         // Remember device only when safe devices are enabled and the client asked.
+        // Safe devices must never satisfy forced-password MFA proof.
         if ($request->boolean('remember') && $this->safeDevicesEnabled() && method_exists($user, 'addSafeDevice')) {
             $user->addSafeDevice($request);
+        }
+
+        // After MFA, continue restricted force-change when required.
+        if (method_exists($user, 'requiresPasswordChange') && $user->requiresPasswordChange()) {
+            return redirect()->route('password.force.edit');
         }
 
         return redirect()->intended(route('dashboard', absolute: false));

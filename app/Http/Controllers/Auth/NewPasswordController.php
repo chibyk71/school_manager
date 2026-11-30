@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers\Auth;
 
+use App\Services\Auth\SessionRevocationService;
+
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Auth\ResetPasswordRequest;
 use App\Support\Auth\AuthenticationEmail;
@@ -135,6 +137,9 @@ class NewPasswordController extends Controller
                 ->log('Password reset successfully');
 
             event(new PasswordReset($user));
+
+            // Online recovery completion: revoke other sessions/tokens (guest has no current session to preserve).
+            app(SessionRevocationService::class)->revokeOtherSessionsAndTokens($user, null);
 
             $this->clearAttempts($throttleKey);
 

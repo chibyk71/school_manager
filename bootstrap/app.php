@@ -20,8 +20,9 @@ return Application::configure(basePath: dirname(__DIR__))
                 \Illuminate\Http\Middleware\AddLinkHeadersForPreloadedAssets::class,
                 \App\Http\Middleware\EnsureCurrentSession::class,
                 \App\Http\Middleware\EnsureAccountEligible::class,
-                \App\Http\Middleware\EnsurePasswordChanged::class,
+                // MFA must complete before forced-password-change when both apply.
                 \App\Http\Middleware\EnsureTwoFactorVerified::class,
+                \App\Http\Middleware\EnsurePasswordChanged::class,
             ],
             prepend: [
                 \App\Http\Middleware\CheckMaintenanceMode::class,
