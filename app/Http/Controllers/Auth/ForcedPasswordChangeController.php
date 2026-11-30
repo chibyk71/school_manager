@@ -10,6 +10,7 @@ use Ichtrojan\Otp\Otp;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\Rules\Password;
@@ -19,25 +20,37 @@ use Inertia\Response as InertiaResponse;
 
 /**
  * Restricted first-login / forced password-change flow.
- * Available without school membership or roles.
  *
  * Security:
- * - MFA-enabled accounts must complete a real MFA challenge first (login order +
- *   EnsureTwoFactorVerified). Proof for replacement is auth.force_change_mfa_proof_at,
- *   which is purpose-bound and never set by safe-device trust.
- * - Non-MFA accounts use a dedicated force-change email OTP (not ordinary email
- *   verification). Verified Person primary email is enough; auth_email_enabled is
- *   not required (verification ≠ login-identifier eligibility).
- * - After replacement: current session may continue; other sessions/tokens revoked
- *   where supported (SessionRevocationService).
+ * - MFA-enabled accounts must complete a real MFA challenge first. Proof for
+ *   replacement is auth.force_change_mfa_proof_at (never set by safe-device trust).
+ * - Non-MFA accounts use a dedicated force-change email OTP under a distinct
+ *   identifier namespace (force-change:{userId}:{email}). Ordinary email verification
+ *   and password-reset OTPs cannot satisfy this namespace (and vice versa).
+ * - Verified Person primary email is enough; auth_email_enabled is not required.
+ * - Email OTP proof is account-bound, email-bound, and time-bound (TTL).
+ * - After replacement: current session may continue; other sessions/tokens revoked.
  */
 class ForcedPasswordChangeController extends Controller
 {
     public const SESSION_MFA_PROOF = 'auth.force_change_mfa_proof_at';
 
-    public const SESSION_EMAIL_OTP_PROOF = 'auth.force_change_email_otp_at';
+    /** Session key for purpose-bound email-OTP proof payload (array: at, user_id, email). */
+    public const SESSION_EMAIL_OTP_PROOF = 'auth.force_change_email_otp_proof';
+
+    /** Proof lifetime in seconds. */
+    public const EMAIL_OTP_PROOF_TTL_SECONDS = 900;
 
     private const EMAIL_OTP_THROTTLE_PREFIX = 'force-pw-email-otp:';
+
+    /**
+     * Distinct OTP identifier so force-change codes cannot satisfy ordinary
+     * email verification or password-reset checks (and vice versa).
+     */
+    public static function forceChangeOtpIdentifier(User $user, string $email): string
+    {
+        return 'force-change:'.$user->id.':'.strtolower(trim($email));
+    }
 
     public function edit(Request $request): InertiaResponse|JsonResponse|RedirectResponse
     {
@@ -57,7 +70,7 @@ class ForcedPasswordChangeController extends Controller
                 'mfa_required' => method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled(),
                 'email_otp_required' => $this->needsEmailOtpProof($user),
                 'has_mfa_proof' => $request->session()->has(self::SESSION_MFA_PROOF),
-                'has_email_otp_proof' => $request->session()->has(self::SESSION_EMAIL_OTP_PROOF),
+                'has_email_otp_proof' => $this->hasValidEmailOtpProof($user, $request),
             ]);
         }
 
@@ -66,7 +79,7 @@ class ForcedPasswordChangeController extends Controller
             'mfaRequired' => method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled(),
             'emailOtpRequired' => $this->needsEmailOtpProof($user),
             'hasMfaProof' => $request->session()->has(self::SESSION_MFA_PROOF),
-            'hasEmailOtpProof' => $request->session()->has(self::SESSION_EMAIL_OTP_PROOF),
+            'hasEmailOtpProof' => $this->hasValidEmailOtpProof($user, $request),
         ]);
     }
 
@@ -96,11 +109,10 @@ class ForcedPasswordChangeController extends Controller
 
         $accounts->setForcePasswordChange($user->fresh(), false);
 
-        // Purpose-bound proofs are single-use for this replacement.
         $request->session()->forget(self::SESSION_MFA_PROOF);
         $request->session()->forget(self::SESSION_EMAIL_OTP_PROOF);
 
-        // Preserve the restricted current session; revoke other sessions/tokens.
+        // Preserve restricted current session; revoke other sessions/tokens where supported.
         $request->session()->regenerate();
         $revocation->revokeOtherSessionsAndTokens($user, $request->session()->getId());
 
@@ -131,7 +143,6 @@ class ForcedPasswordChangeController extends Controller
             throw ValidationException::withMessages(['otp' => 'No primary email on the linked person.']);
         }
 
-        // Verified Person email required; login-identifier enablement is independent.
         if ($user->auth_email_verified_at === null) {
             throw ValidationException::withMessages([
                 'otp' => 'Primary email must be verified before it can be used for this operation.',
@@ -148,15 +159,16 @@ class ForcedPasswordChangeController extends Controller
 
         RateLimiter::hit($throttleKey, 60 * 15);
 
-        // Resend invalidates prior unused codes for this identifier (OTP package semantics).
-        $otp = app(Otp::class)->generate(strtolower($email), 'numeric', 6, 10);
+        // Purpose-bound identifier; generating again invalidates prior unused codes.
+        $identifier = self::forceChangeOtpIdentifier($user, $email);
+        $otp = app(Otp::class)->generate($identifier, 'numeric', 6, 10);
 
         try {
             Notification::route('mail', $email)->notify(
                 new \App\Notifications\ForcePasswordChangeOtpNotification((string) $otp->token)
             );
         } catch (\Throwable $e) {
-            \Illuminate\Support\Facades\Log::warning('Force-change email OTP delivery failed: '.$e->getMessage());
+            Log::warning('Force-change email OTP delivery failed: '.$e->getMessage());
         }
 
         if ($request->expectsJson()) {
@@ -167,7 +179,7 @@ class ForcedPasswordChangeController extends Controller
     }
 
     /**
-     * Validate force-change email OTP and set purpose-bound session proof.
+     * Validate force-change email OTP and set purpose-bound, time-bound session proof.
      */
     public function verifyEmailOtp(Request $request): RedirectResponse|JsonResponse
     {
@@ -197,14 +209,21 @@ class ForcedPasswordChangeController extends Controller
             'otp' => ['required', 'string', 'size:6'],
         ]);
 
-        $response = app(Otp::class)->validate(strtolower($email), $validated['otp']);
-        if (! $response->status) {
+        $identifier = self::forceChangeOtpIdentifier($user, $email);
+        $check = app(Otp::class)->validate($identifier, $validated['otp']);
+
+        if (! ($check->status ?? false)) {
             RateLimiter::hit($throttleKey, 60 * 15);
-            throw ValidationException::withMessages(['otp' => 'Invalid or expired code.']);
+            throw ValidationException::withMessages(['otp' => 'Invalid or expired verification code.']);
         }
 
         RateLimiter::clear($throttleKey);
-        $request->session()->put(self::SESSION_EMAIL_OTP_PROOF, time());
+
+        $request->session()->put(self::SESSION_EMAIL_OTP_PROOF, [
+            'at' => time(),
+            'user_id' => (string) $user->id,
+            'email' => strtolower(trim($email)),
+        ]);
 
         if ($request->expectsJson()) {
             return response()->json(['message' => 'Email verified for password change.']);
@@ -218,8 +237,7 @@ class ForcedPasswordChangeController extends Controller
      */
     protected function ensureVerificationBeforePasswordChange(User $user, Request $request): void
     {
-        // Case 1: MFA enabled — require purpose-bound force-change MFA proof.
-        // auth.2fa_confirmed_at (including from safe-device) is NOT sufficient.
+        // Case 1: MFA enabled — purpose-bound force-change MFA proof only.
         if (method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled()) {
             if (! $request->session()->has(self::SESSION_MFA_PROOF)) {
                 $msg = 'Two-factor authentication must be completed before changing your password.';
@@ -234,7 +252,7 @@ class ForcedPasswordChangeController extends Controller
         // Case 2: No MFA — verified Person primary email + purpose-bound OTP proof.
         // auth_email_enabled is intentionally not required.
         if ($user->auth_email_verified_at !== null && filled($user->profile?->email)) {
-            if ($request->session()->has(self::SESSION_EMAIL_OTP_PROOF)) {
+            if ($this->hasValidEmailOtpProof($user, $request)) {
                 return;
             }
             $msg = 'Please verify your email with the one-time code before changing your password.';
@@ -247,6 +265,30 @@ class ForcedPasswordChangeController extends Controller
         throw ValidationException::withMessages([
             $request->expectsJson() ? 'verification' : 'password' => $msg,
         ]);
+    }
+
+    /**
+     * Proof must be present, unexpired, and bound to the authenticated account + email.
+     */
+    protected function hasValidEmailOtpProof(User $user, Request $request): bool
+    {
+        $proof = $request->session()->get(self::SESSION_EMAIL_OTP_PROOF);
+        if (! is_array($proof)) {
+            return false;
+        }
+        if ((string) ($proof['user_id'] ?? '') !== (string) $user->id) {
+            return false;
+        }
+        $email = strtolower(trim((string) ($user->profile?->email ?? '')));
+        if ($email === '' || strtolower(trim((string) ($proof['email'] ?? ''))) !== $email) {
+            return false;
+        }
+        $at = (int) ($proof['at'] ?? 0);
+        if ($at <= 0 || (time() - $at) > self::EMAIL_OTP_PROOF_TTL_SECONDS) {
+            return false;
+        }
+
+        return true;
     }
 
     protected function needsEmailOtpProof(User $user): bool

@@ -112,8 +112,15 @@ class TwoFactorController extends Controller
             return redirect()->route('dashboard');
         }
 
-        if ($request->session()->get('auth.2fa_confirmed_at')) {
+        $forcePending = method_exists($user, 'requiresPasswordChange') && $user->requiresPasswordChange();
+
+        // Generic MFA marker is insufficient when mandatory replacement is pending —
+        // require a fresh challenge so purpose-bound force_change_mfa_proof_at is set.
+        if ($request->session()->get('auth.2fa_confirmed_at') && ! $forcePending) {
             return redirect()->intended(route('dashboard', absolute: false));
+        }
+        if ($forcePending && $request->session()->get('auth.force_change_mfa_proof_at')) {
+            return redirect()->route('password.force.edit');
         }
 
         if ($this->isSafeDeviceBypassAllowed($user, $request)) {
@@ -200,9 +207,19 @@ class TwoFactorController extends Controller
     /**
      * Whether safe-device bypass is allowed for this request (config + User API).
      */
+    /**
+     * Safe-device trust may skip the challenge only for ordinary workspace access.
+     * When mandatory password replacement is pending, safe-device MUST NOT bypass:
+     * the user is required to complete a fresh TOTP/recovery challenge so that
+     * auth.force_change_mfa_proof_at can be established by verify().
+     */
     protected function isSafeDeviceBypassAllowed($user, Request $request): bool
     {
-        if (! $this->safeDevicesEnabled()) {
+        if (method_exists($user, 'requiresPasswordChange') && $user->requiresPasswordChange()) {
+            return false;
+        }
+
+        if (! (bool) config('two-factor.safe_devices.enabled', false)) {
             return false;
         }
 

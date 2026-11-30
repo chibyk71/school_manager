@@ -15,21 +15,30 @@ use Illuminate\Validation\ValidationException;
 /**
  * Offline identity-verified password recovery.
  *
- * Workflow:
- * 1) Account holder initiates (public, non-enumerating response).
+ * Workflow (approved R13 handoff):
+ * 1) Account holder initiates from their browser (public, non-enumerating).
+ *    The initiating session retains an initiator token; only a hash is stored.
  * 2) School-scoped admin verifies identity offline and approves/rejects.
- * 3) Ordinary targets: one approver. Privileged targets: two distinct approvers.
- * 4) After required approvals, a one-time capability is generated (returned once
- *    to the admin channel for private handoff — never stored in plain form).
- * 5) Holder redeems capability, sets permanent password; capability consumed;
- *    other sessions/tokens revoked; MFA preserved.
+ *    Approval changes state only — administrators never receive or retrieve a
+ *    redemption credential.
+ * 3) After approval, only the initiating holder (token + optional session binding)
+ *    can redeem and set a permanent password.
+ * 4) Redemption is single-use; sessions/tokens are revoked; MFA is preserved.
  *
- * Admins never create requests on behalf of users, never retrieve an existing
- * raw capability after issuance, and never set the permanent password for the user.
+ * PRODUCT DECISION (dual approval): requiresDualApproval() currently treats
+ * Laratrust super-admin / school admin as privileged. This is provisional —
+ * Authorization domain has not published an authoritative privilege catalogue.
+ * See PasswordRecoveryRequest::requiresDualApproval() and the delivery report.
  */
 class OfflinePasswordRecoveryService
 {
     public const GENERIC_INITIATE_MESSAGE = 'If an eligible account exists, a recovery request was recorded for school review.';
+
+    public const INITIATOR_SESSION_KEY = 'auth.offline_recovery_initiator';
+
+    public const PENDING_TTL_HOURS = 72;
+
+    public const APPROVED_TTL_HOURS = 24;
 
     public function __construct(
         protected SessionRevocationService $revocation,
@@ -39,178 +48,234 @@ class OfflinePasswordRecoveryService
 
     /**
      * Public initiation. Always returns the same message shape.
+     * When a request is created, initiator_token_plain is returned once for the
+     * caller to place in the initiating session — never shown to administrators.
      *
-     * @return array{message: string, request_id: ?string}
+     * @return array{message: string, request_id: ?string, initiator_token_plain: ?string}
      */
     public function initiate(?User $account, School $school): array
     {
         $message = self::GENERIC_INITIATE_MESSAGE;
 
         if ($account === null || ! $account->canAuthenticate()) {
-            return ['message' => $message, 'request_id' => null];
+            return ['message' => $message, 'request_id' => null, 'initiator_token_plain' => null];
         }
 
-        // Membership at the school is required so admins can process offline.
         if (! $account->schools()->where('schools.id', $school->id)->exists()) {
-            return ['message' => $message, 'request_id' => null];
+            return ['message' => $message, 'request_id' => null, 'initiator_token_plain' => null];
         }
 
-        // One open pending request per account+school.
-        $existing = PasswordRecoveryRequest::query()
-            ->where('user_id', $account->id)
-            ->where('school_id', $school->id)
-            ->where('status', PasswordRecoveryRequest::STATUS_PENDING)
-            ->first();
+        return DB::transaction(function () use ($account, $school, $message) {
+            $this->expireStaleRequests($account->id, $school->id);
 
-        if ($existing) {
-            return ['message' => $message, 'request_id' => $existing->id];
-        }
+            $existing = PasswordRecoveryRequest::query()
+                ->where('user_id', $account->id)
+                ->where('school_id', $school->id)
+                ->whereIn('status', [
+                    PasswordRecoveryRequest::STATUS_PENDING,
+                    PasswordRecoveryRequest::STATUS_APPROVED,
+                ])
+                ->lockForUpdate()
+                ->first();
 
-        $request = PasswordRecoveryRequest::query()->create([
-            'user_id' => $account->id,
-            'school_id' => $school->id,
-            'status' => PasswordRecoveryRequest::STATUS_PENDING,
-            'initiated_at' => now(),
-            'approval_count' => 0,
-        ]);
-
-        return ['message' => $message, 'request_id' => $request->id];
-    }
-
-    /**
-     * School-scoped approval. Self-approval is rejected.
-     *
-     * @return array{request: PasswordRecoveryRequest, capability_plain: ?string}
-     */
-    public function approve(PasswordRecoveryRequest $request, User $approver): array
-    {
-        return DB::transaction(function () use ($request, $approver) {
-            /** @var PasswordRecoveryRequest $locked */
-            $locked = PasswordRecoveryRequest::query()->whereKey($request->id)->lockForUpdate()->firstOrFail();
-
-            if ($locked->status !== PasswordRecoveryRequest::STATUS_PENDING
-                && $locked->status !== PasswordRecoveryRequest::STATUS_APPROVED) {
-                throw ValidationException::withMessages(['request' => 'This recovery request cannot be approved.']);
+            // Concurrency-safe: one active request per account+school.
+            if ($existing) {
+                return ['message' => $message, 'request_id' => $existing->id, 'initiator_token_plain' => null];
             }
 
-            if ($locked->user_id === $approver->id) {
-                throw ValidationException::withMessages(['request' => 'You cannot approve your own recovery request.']);
-            }
+            $plain = Str::random(64);
 
-            // Approver must belong to the school (school-scoped authorization).
-            if (! $approver->schools()->where('schools.id', $locked->school_id)->exists()
-                && ! (method_exists($approver, 'hasRole') && $approver->hasRole('super-admin'))) {
-                throw ValidationException::withMessages(['request' => 'Approver is not authorized for this school.']);
-            }
-
-            $required = $locked->requiresDualApproval() ? 2 : 1;
-
-            if ($locked->first_approver_id === $approver->id || $locked->second_approver_id === $approver->id) {
-                throw ValidationException::withMessages(['request' => 'You have already approved this request.']);
-            }
-
-            if ($locked->first_approver_id === null) {
-                $locked->first_approver_id = $approver->id;
-                $locked->approval_count = 1;
-            } elseif ($locked->second_approver_id === null) {
-                $locked->second_approver_id = $approver->id;
-                $locked->approval_count = 2;
-            } else {
-                throw ValidationException::withMessages(['request' => 'Approval quota already met.']);
-            }
-
-            $capabilityPlain = null;
-
-            if ($locked->approval_count >= $required) {
-                $capabilityPlain = Str::random(64);
-                $locked->capability_hash = Hash::make($capabilityPlain);
-                $locked->capability_expires_at = now()->addHours(24);
-                $locked->status = PasswordRecoveryRequest::STATUS_APPROVED;
-            }
-
-            $locked->save();
+            $request = PasswordRecoveryRequest::query()->create([
+                'user_id' => $account->id,
+                'school_id' => $school->id,
+                'status' => PasswordRecoveryRequest::STATUS_PENDING,
+                'initiated_at' => now(),
+                'expires_at' => now()->addHours(self::PENDING_TTL_HOURS),
+                'initiator_token_hash' => Hash::make($plain),
+                'approval_count' => 0,
+            ]);
 
             return [
-                'request' => $locked->fresh(),
-                // Returned once to the approving administrator for private offline handoff.
-                'capability_plain' => $capabilityPlain,
+                'message' => $message,
+                'request_id' => $request->id,
+                'initiator_token_plain' => $plain,
             ];
         });
     }
 
-    public function reject(PasswordRecoveryRequest $request, User $approver, ?string $reason = null): PasswordRecoveryRequest
+    /**
+     * School-scoped approval. Never returns a redemption credential.
+     *
+     * @return array{request: PasswordRecoveryRequest, fully_approved: bool}
+     */
+    public function approve(PasswordRecoveryRequest $request, User $approver, ?string $verificationMethod = null, ?string $notes = null): array
     {
-        return DB::transaction(function () use ($request, $approver, $reason) {
-            /** @var PasswordRecoveryRequest $locked */
+        return DB::transaction(function () use ($request, $approver, $verificationMethod, $notes) {
             $locked = PasswordRecoveryRequest::query()->whereKey($request->id)->lockForUpdate()->firstOrFail();
 
-            if ($locked->status !== PasswordRecoveryRequest::STATUS_PENDING) {
-                throw ValidationException::withMessages(['request' => 'Only pending requests can be rejected.']);
+            $this->expireIfNeeded($locked);
+            $locked->refresh();
+
+            if ($locked->status === PasswordRecoveryRequest::STATUS_EXPIRED) {
+                throw ValidationException::withMessages(['request' => 'This recovery request has expired.']);
             }
 
-            if ($locked->user_id === $approver->id) {
-                throw ValidationException::withMessages(['request' => 'You cannot reject your own recovery request.']);
+            if (! $locked->isPending() && ! $locked->isApproved()) {
+                throw ValidationException::withMessages(['request' => 'This recovery request cannot be approved.']);
             }
 
-            $locked->forceFill([
-                'status' => PasswordRecoveryRequest::STATUS_REJECTED,
-                'rejection_reason' => $reason,
-                'capability_hash' => null,
-                'capability_expires_at' => null,
-            ])->save();
+            if ((string) $approver->id === (string) $locked->user_id) {
+                throw ValidationException::withMessages(['request' => 'Self-approval is not permitted.']);
+            }
+
+            if ($locked->first_approver_id && (string) $locked->first_approver_id === (string) $approver->id) {
+                throw ValidationException::withMessages(['request' => 'Duplicate approval by the same administrator is not permitted.']);
+            }
+            if ($locked->second_approver_id && (string) $locked->second_approver_id === (string) $approver->id) {
+                throw ValidationException::withMessages(['request' => 'Duplicate approval by the same administrator is not permitted.']);
+            }
+
+            $needsDual = $locked->requiresDualApproval();
+
+            if ($locked->approval_count === 0) {
+                $locked->first_approver_id = $approver->id;
+                $locked->first_approved_at = now();
+                $locked->identity_verification_method = $verificationMethod;
+                $locked->identity_verification_notes = $notes;
+                $locked->approval_count = 1;
+            } elseif ($needsDual && $locked->approval_count === 1) {
+                $locked->second_approver_id = $approver->id;
+                $locked->second_approved_at = now();
+                $locked->approval_count = 2;
+            } else {
+                throw ValidationException::withMessages(['request' => 'No further approval is required.']);
+            }
+
+            $fully = ! $needsDual || $locked->approval_count >= 2;
+            if ($fully) {
+                $locked->status = PasswordRecoveryRequest::STATUS_APPROVED;
+                $locked->expires_at = now()->addHours(self::APPROVED_TTL_HOURS);
+            }
+
+            $locked->save();
+
+            return ['request' => $locked->fresh(), 'fully_approved' => $fully];
+        });
+    }
+
+    public function reject(PasswordRecoveryRequest $request, User $rejector, ?string $reason = null): PasswordRecoveryRequest
+    {
+        return DB::transaction(function () use ($request, $rejector, $reason) {
+            $locked = PasswordRecoveryRequest::query()->whereKey($request->id)->lockForUpdate()->firstOrFail();
+
+            if (! $locked->isPending() && ! $locked->isApproved()) {
+                throw ValidationException::withMessages(['request' => 'This recovery request cannot be rejected.']);
+            }
+
+            if ((string) $rejector->id === (string) $locked->user_id) {
+                throw ValidationException::withMessages(['request' => 'Self-rejection is not permitted.']);
+            }
+
+            $locked->status = PasswordRecoveryRequest::STATUS_REJECTED;
+            $locked->rejected_by_id = $rejector->id;
+            $locked->rejected_at = now();
+            $locked->rejection_reason = $reason;
+            $locked->save();
 
             return $locked->fresh();
         });
     }
 
     /**
-     * Redeem a one-time capability and set the permanent password.
+     * Holder redeems with the initiator token retained from initiation.
+     * Administrators never possess this token.
      */
-    public function redeem(string $capabilityPlain, string $newPassword): User
+    public function redeem(string $initiatorToken, string $newPassword): User
     {
-        if (strlen($newPassword) < 8) {
-            throw ValidationException::withMessages(['password' => 'Password must be at least 8 characters.']);
-        }
-
-        return DB::transaction(function () use ($capabilityPlain, $newPassword) {
+        return DB::transaction(function () use ($initiatorToken, $newPassword) {
             $candidates = PasswordRecoveryRequest::query()
                 ->where('status', PasswordRecoveryRequest::STATUS_APPROVED)
-                ->whereNotNull('capability_hash')
-                ->where('capability_expires_at', '>', now())
+                ->where(function ($q) {
+                    $q->whereNull('expires_at')->orWhere('expires_at', '>', now());
+                })
                 ->lockForUpdate()
                 ->get();
 
             $match = null;
             foreach ($candidates as $candidate) {
-                if (Hash::check($capabilityPlain, $candidate->capability_hash)) {
+                if ($candidate->initiator_token_hash && Hash::check($initiatorToken, $candidate->initiator_token_hash)) {
                     $match = $candidate;
                     break;
                 }
             }
 
             if ($match === null) {
-                throw ValidationException::withMessages(['capability' => 'Invalid or expired recovery capability.']);
+                throw ValidationException::withMessages([
+                    'capability' => 'Invalid or expired recovery credential.',
+                ]);
             }
 
-            /** @var User $user */
             $user = User::query()->whereKey($match->user_id)->lockForUpdate()->firstOrFail();
+
+            if (! $user->canAuthenticate()) {
+                throw ValidationException::withMessages(['capability' => 'Account is not eligible to recover.']);
+            }
 
             $user->forceFill([
                 'password' => $newPassword,
                 'force_password_change' => false,
             ])->save();
 
-            $match->forceFill([
-                'status' => PasswordRecoveryRequest::STATUS_REDEEMED,
-                'redeemed_at' => now(),
-                'capability_hash' => null, // atomic consume — no replay
-                'capability_expires_at' => null,
-            ])->save();
+            $this->accounts->setForcePasswordChange($user->fresh(), false);
 
-            // MFA preserved by not touching two-factor columns.
-            $this->revocation->revokeOtherSessionsAndTokens($user, null);
+            $match->status = PasswordRecoveryRequest::STATUS_REDEEMED;
+            $match->redeemed_at = now();
+            $match->initiator_token_hash = null; // consume
+            $match->sessions_revoked_at = now();
+            $match->save();
+
+            // Revoke all prior sessions/tokens — holder must sign in with new password.
+            $this->revocation->revokeAllSessionsAndTokens($user);
+
+            Log::info('Offline recovery redeemed', [
+                'request_id' => $match->id,
+                'user_id' => $user->id,
+            ]);
 
             return $user->fresh();
         });
+    }
+
+    public function expireStaleRequests(?string $userId = null, ?string $schoolId = null): int
+    {
+        $q = PasswordRecoveryRequest::query()
+            ->whereIn('status', [
+                PasswordRecoveryRequest::STATUS_PENDING,
+                PasswordRecoveryRequest::STATUS_APPROVED,
+            ])
+            ->whereNotNull('expires_at')
+            ->where('expires_at', '<=', now());
+
+        if ($userId) {
+            $q->where('user_id', $userId);
+        }
+        if ($schoolId) {
+            $q->where('school_id', $schoolId);
+        }
+
+        return $q->update(['status' => PasswordRecoveryRequest::STATUS_EXPIRED]);
+    }
+
+    protected function expireIfNeeded(PasswordRecoveryRequest $request): void
+    {
+        if ($request->expires_at && $request->expires_at->isPast()
+            && in_array($request->status, [
+                PasswordRecoveryRequest::STATUS_PENDING,
+                PasswordRecoveryRequest::STATUS_APPROVED,
+            ], true)
+        ) {
+            $request->status = PasswordRecoveryRequest::STATUS_EXPIRED;
+            $request->save();
+        }
     }
 }

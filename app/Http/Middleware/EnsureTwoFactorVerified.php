@@ -11,16 +11,16 @@ use Symfony\Component\HttpFoundation\Response;
  *
  * Accounts without MFA enabled pass through. When MFA is enabled, access is allowed
  * only if the session has completed a real challenge (auth.2fa_confirmed_at) or —
- * when two-factor.safe_devices.enabled — the request presents a valid safe device.
+ * when two-factor.safe_devices.enabled and force_password_change is false — the
+ * request presents a valid safe device.
  *
- * Security invariant (forced password change):
- * Safe-device trust may write auth.2fa_confirmed_at for ordinary workspace access.
- * It MUST NOT write or satisfy auth.force_change_mfa_proof_at. That dedicated,
- * purpose-bound marker is set only by TwoFactorController::verify after a successful
- * TOTP/recovery challenge while force_password_change is true.
- *
- * Forced-password routes are intentionally NOT exempt here: MFA (when enabled) must
- * complete before the restricted password-change screen is entered.
+ * Security invariants (forced password change):
+ * - Safe-device trust MUST NOT skip the MFA challenge when requiresPasswordChange().
+ * - Safe-device trust MUST NOT write auth.force_change_mfa_proof_at.
+ * - That purpose-bound marker is set only by TwoFactorController::verify after a
+ *   successful TOTP/recovery challenge while force_password_change is true.
+ * - Forced-password routes are intentionally not exempt: MFA (when enabled) must
+ *   complete before the restricted password-change screen is entered.
  */
 class EnsureTwoFactorVerified
 {
@@ -32,13 +32,9 @@ class EnsureTwoFactorVerified
             return $next($request);
         }
 
-        // Real challenge confirmation for this session (set by TwoFactorController::verify only).
-        if ($request->session()->get('auth.2fa_confirmed_at')) {
-            return $next($request);
-        }
+        $forcePending = method_exists($user, 'requiresPasswordChange') && $user->requiresPasswordChange();
 
         // Challenge and management routes must remain reachable without a prior marker.
-        // Forced-password routes are deliberately excluded: user must complete MFA first.
         if ($request->routeIs([
             '2fa.challenge',
             '2fa.verify',
@@ -46,25 +42,38 @@ class EnsureTwoFactorVerified
             '2fa.confirm',
             '2fa.disable',
             'logout',
+            // Restricted force-change OTP endpoints are only for non-MFA accounts;
+            // MFA accounts reach force-change only after purpose-bound MFA proof.
+            'password.force.edit',
+            'password.force.update',
+            'password.force.otp.send',
+            'password.force.otp.verify',
         ])) {
+            // Still require MFA proof before force-change edit/update when MFA is on.
+            if ($forcePending && $request->routeIs(['password.force.edit', 'password.force.update'])) {
+                if (! $request->session()->get('auth.force_change_mfa_proof_at')) {
+                    return redirect()->route('2fa.challenge');
+                }
+            }
+
             return $next($request);
         }
 
-        // Safe-device bypass for ordinary workspace routes only.
-        // Does NOT grant auth.force_change_mfa_proof_at (forced-change proof).
-        if ((bool) config('two-factor.safe_devices.enabled', false)
+        // Real challenge confirmation for this session (set by TwoFactorController::verify).
+        if ($request->session()->get('auth.2fa_confirmed_at')) {
+            return $next($request);
+        }
+
+        // Safe-device bypass is DISABLED while mandatory password replacement is pending.
+        // The user must complete a fresh TOTP/recovery challenge even with a valid cookie.
+        if (! $forcePending
+            && (bool) config('two-factor.safe_devices.enabled', false)
             && method_exists($user, 'isSafeDevice')
-            && $user->isSafeDevice($request)) {
+            && $user->isSafeDevice($request)
+        ) {
             $request->session()->put('auth.2fa_confirmed_at', time());
 
             return $next($request);
-        }
-
-        if ($request->expectsJson()) {
-            return response()->json([
-                'message' => 'Two-factor authentication required.',
-                'two_factor_required' => true,
-            ], 403);
         }
 
         return redirect()->route('2fa.challenge');

@@ -31,6 +31,12 @@ class SessionRevocationService
         $this->finishDeviceSessions($user);
     }
 
+    /** Revoke every server-side session and token for the account (offline recovery). */
+    public function revokeAllSessionsAndTokens(User $user): void
+    {
+        $this->revokeOtherSessionsAndTokens($user, null);
+    }
+
     protected function revokeLaravelSessions(User $user, ?string $currentSessionId): void
     {
         if (! Schema::hasTable('sessions')) {

@@ -187,11 +187,13 @@ class PersonAuthenticationR13VerificationTest extends TestCase
 
     public function test_forced_password_change_regenerates_session(): void
     {
-        // ProfileFactory email is optional — force-change requires a filled primary email.
         $user = $this->mkUser('sess_reg', e: 'sess-reg@test.com', fc: true);
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->actingAs($user);
-        $this->withSession(['auth.force_change_email_otp_at' => time()]);
+        $identifier = \App\Http\Controllers\Auth\ForcedPasswordChangeController::forceChangeOtpIdentifier($user, 'sess-reg@test.com');
+        $known = app(\Ichtrojan\Otp\Otp::class)->generate($identifier, 'numeric', 6, 10);
+        $token = (string) ($known->token ?? $known->otp ?? '');
+        $this->post(route('password.force.otp.verify'), ['otp' => $token]);
         $old = session()->getId();
         $this->put('/password/force', [
             'password' => 'newSessionPass1!', 'password_confirmation' => 'newSessionPass1!',
@@ -201,21 +203,18 @@ class PersonAuthenticationR13VerificationTest extends TestCase
 
     public function test_forced_password_change_clears_force_flag(): void
     {
-        // Explicit email: ProfileFactory uses fake()->optional()->safeEmail() and can be null.
-        // Session proof must ride on the HTTP request bag (withSession), not session()->put alone.
         $user = $this->mkUser('flag_clr', e: 'flag-clr@test.com', fc: true);
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->assertTrue($user->requiresPasswordChange());
-        $this->assertNotEmpty($user->fresh()->profile?->email);
-
-        $this->actingAs($user->fresh())
-            ->withSession(['auth.force_change_email_otp_at' => time()])
-            ->withoutExceptionHandling()
-            ->put('/password/force', [
-                'password' => 'newSessionPass2!',
-                'password_confirmation' => 'newSessionPass2!',
-            ]);
-
+        $this->actingAs($user->fresh());
+        $identifier = \App\Http\Controllers\Auth\ForcedPasswordChangeController::forceChangeOtpIdentifier($user, 'flag-clr@test.com');
+        $known = app(\Ichtrojan\Otp\Otp::class)->generate($identifier, 'numeric', 6, 10);
+        $token = (string) ($known->token ?? $known->otp ?? '');
+        $this->post(route('password.force.otp.verify'), ['otp' => $token])->assertRedirect();
+        $this->put('/password/force', [
+            'password' => 'newSessionPass2!',
+            'password_confirmation' => 'newSessionPass2!',
+        ]);
         $user->refresh();
         $this->assertFalse($user->requiresPasswordChange());
     }
@@ -225,7 +224,10 @@ class PersonAuthenticationR13VerificationTest extends TestCase
         $user = $this->mkUser('sess_keep', e: 'sess-keep@test.com', fc: true);
         $user->forceFill(['auth_email_verified_at' => now(), 'auth_email_enabled' => true])->save();
         $this->actingAs($user);
-        $this->withSession(['auth.force_change_email_otp_at' => time()]);
+        $identifier = \App\Http\Controllers\Auth\ForcedPasswordChangeController::forceChangeOtpIdentifier($user, 'sess-keep@test.com');
+        $known = app(\Ichtrojan\Otp\Otp::class)->generate($identifier, 'numeric', 6, 10);
+        $token = (string) ($known->token ?? $known->otp ?? '');
+        $this->post(route('password.force.otp.verify'), ['otp' => $token]);
         $this->put('/password/force', [
             'password' => 'newSessionPass3!', 'password_confirmation' => 'newSessionPass3!',
         ]);

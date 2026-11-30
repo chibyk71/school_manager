@@ -11,13 +11,16 @@ use App\Support\Auth\AuthenticationEmail;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\Rules\Password;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
 
 /**
  * Offline identity-verified recovery HTTP endpoints.
- * Public initiation is non-enumerating. Approval is school-scoped and authorized.
+ *
+ * Public initiation is non-enumerating. The initiator token is stored only in the
+ * initiating browser session — approval responses never include a redemption credential.
  */
 class OfflinePasswordRecoveryController extends Controller
 {
@@ -25,35 +28,60 @@ class OfflinePasswordRecoveryController extends Controller
     {
     }
 
-    /**
-     * Public initiation. Identifier may be username or email; response is always generic.
-     */
     public function initiate(Request $request): JsonResponse|RedirectResponse
     {
+        $throttleKey = 'offline-recovery-init:'.$request->ip();
+        if (RateLimiter::tooManyAttempts($throttleKey, 6)) {
+            throw ValidationException::withMessages([
+                'login' => 'Too many recovery attempts. Please try again later.',
+            ]);
+        }
+        RateLimiter::hit($throttleKey, 60);
+
         $validated = $request->validate([
-            'login' => ['required', 'string'],
-            'school_id' => ['required', 'exists:schools,id'],
+            'login' => ['required', 'string', 'max:255'],
+            'school_id' => ['required', 'uuid', 'exists:schools,id'],
         ]);
 
         $school = School::query()->findOrFail($validated['school_id']);
         $login = trim($validated['login']);
 
-        $account = User::query()->whereRaw('LOWER(username) = ?', [strtolower($login)])->first();
-        if ($account === null && filter_var($login, FILTER_VALIDATE_EMAIL)) {
-            $account = AuthenticationEmail::resolveEligibleAccount(strtolower($login));
-            // Offline recovery may also match by Person email without auth-email login eligibility,
-            // but public response stays generic. Prefer username or known eligible account.
-            if ($account === null) {
-                $account = User::query()
-                    ->whereHas('profile', fn ($q) => $q->whereRaw('LOWER(email) = ?', [strtolower($login)]))
-                    ->first();
+        // Offline recovery is identity-verified by the school, not email-login entitlement.
+        // Resolve by username or by Person primary email (verified state not required here).
+        $account = null;
+        if (str_contains($login, '@')) {
+            $normalized = AuthenticationEmail::normalize($login);
+            $profile = \App\Models\Profile::query()
+                ->whereRaw('LOWER(email) = ?', [$normalized])
+                ->whereNotNull('user_id')
+                ->whereNull('deleted_at')
+                ->with('user')
+                ->get();
+            // Fail closed on shared emails.
+            if ($profile->count() === 1) {
+                $account = $profile->first()->user;
             }
+        } else {
+            $account = User::query()->where('username', $login)->first();
         }
 
-        $result = $this->recovery->initiate($account, $school);
+        $result = $this->recovery->initiate($account instanceof User ? $account : null, $school);
+
+        // Holder-only token stays in the initiating session; never in the admin path.
+        if (! empty($result['initiator_token_plain'])) {
+            $request->session()->put(OfflinePasswordRecoveryService::INITIATOR_SESSION_KEY, [
+                'token' => $result['initiator_token_plain'],
+                'request_id' => $result['request_id'],
+                'at' => time(),
+            ]);
+        }
 
         if ($request->expectsJson()) {
-            return response()->json(['message' => $result['message']]);
+            return response()->json([
+                'message' => $result['message'],
+                // Intentionally omit initiator_token and request_id from public JSON
+                // to preserve non-enumeration; token is session-bound only.
+            ]);
         }
 
         return back()->with('status', $result['message']);
@@ -62,49 +90,76 @@ class OfflinePasswordRecoveryController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        $school = function_exists('GetSchoolModel') ? GetSchoolModel() : null;
-        if ($school === null) {
-            abort(403, 'School context required.');
+        $schoolId = $request->query('school_id') ?? $request->header('X-School-Id');
+
+        if (! $schoolId) {
+            abort(422, 'school_id is required.');
         }
 
+        $school = School::query()->findOrFail($schoolId);
         $this->authorizeSchoolAdmin($user, $school);
+
+        $this->recovery->expireStaleRequests(schoolId: $school->id);
 
         $items = PasswordRecoveryRequest::query()
             ->where('school_id', $school->id)
-            ->with(['user.profile'])
-            ->latest('initiated_at')
+            ->whereIn('status', [
+                PasswordRecoveryRequest::STATUS_PENDING,
+                PasswordRecoveryRequest::STATUS_APPROVED,
+            ])
+            ->with(['user:id,username', 'firstApprover:id,username'])
+            ->orderByDesc('initiated_at')
             ->limit(100)
-            ->get();
+            ->get()
+            ->makeHidden(['initiator_token_hash']);
+
+        if ($request->expectsJson()) {
+            return response()->json(['data' => $items]);
+        }
 
         return Inertia::render('Auth/OfflineRecovery/Index', [
             'requests' => $items,
-            'school_id' => $school->id,
+            'schoolId' => $school->id,
         ]);
     }
 
     public function approve(Request $request, PasswordRecoveryRequest $passwordRecoveryRequest): JsonResponse|RedirectResponse
     {
         $user = $request->user();
-        $school = $passwordRecoveryRequest->school;
-        $this->authorizeSchoolAdmin($user, $school);
+        $this->authorizeSchoolAdmin($user, $passwordRecoveryRequest->school);
 
-        $result = $this->recovery->approve($passwordRecoveryRequest, $user);
+        $throttleKey = 'offline-recovery-approve:'.$user->id;
+        if (RateLimiter::tooManyAttempts($throttleKey, 20)) {
+            throw ValidationException::withMessages(['request' => 'Too many approval attempts.']);
+        }
+        RateLimiter::hit($throttleKey, 60);
 
-        // Capability plain is returned once for private offline handoff — never persisted.
+        $validated = $request->validate([
+            'identity_verification_method' => ['nullable', 'string', 'max:64'],
+            'identity_verification_notes' => ['nullable', 'string', 'max:2000'],
+        ]);
+
+        $result = $this->recovery->approve(
+            $passwordRecoveryRequest,
+            $user,
+            $validated['identity_verification_method'] ?? null,
+            $validated['identity_verification_notes'] ?? null,
+        );
+
+        // NEVER include a recovery capability or initiator token in the admin response.
         if ($request->expectsJson()) {
             return response()->json([
-                'message' => $result['capability_plain']
-                    ? 'Recovery approved. Deliver the capability privately to the account holder.'
-                    : 'Approval recorded. Additional approval required for this account.',
-                'capability' => $result['capability_plain'],
+                'message' => $result['fully_approved']
+                    ? 'Recovery request approved. The account holder may complete redemption.'
+                    : 'Approval recorded; additional approval required.',
                 'status' => $result['request']->status,
                 'approval_count' => $result['request']->approval_count,
             ]);
         }
 
-        return back()
-            ->with('success', $result['capability_plain'] ? 'Recovery approved.' : 'Approval recorded.')
-            ->with('recovery_capability', $result['capability_plain']);
+        return back()->with('success', $result['fully_approved']
+            ? 'Recovery request approved.'
+            : 'Approval recorded; additional approval required.');
     }
 
     public function reject(Request $request, PasswordRecoveryRequest $passwordRecoveryRequest): JsonResponse|RedirectResponse
@@ -133,11 +188,25 @@ class OfflinePasswordRecoveryController extends Controller
     public function redeem(Request $request): JsonResponse|RedirectResponse
     {
         $validated = $request->validate([
-            'capability' => ['required', 'string'],
+            'capability' => ['nullable', 'string'],
             'password' => ['required', 'confirmed', Password::defaults()],
         ]);
 
-        $this->recovery->redeem($validated['capability'], $validated['password']);
+        // Prefer session-bound initiator token; allow explicit capability only as
+        // the same initiator token value (never issued to administrators).
+        $sessionBag = $request->session()->get(OfflinePasswordRecoveryService::INITIATOR_SESSION_KEY);
+        $token = $validated['capability']
+            ?? (is_array($sessionBag) ? ($sessionBag['token'] ?? null) : null);
+
+        if (! is_string($token) || $token === '') {
+            throw ValidationException::withMessages([
+                'capability' => 'Recovery credential is missing. Initiate recovery from this browser first.',
+            ]);
+        }
+
+        $this->recovery->redeem($token, $validated['password']);
+
+        $request->session()->forget(OfflinePasswordRecoveryService::INITIATOR_SESSION_KEY);
 
         if ($request->expectsJson()) {
             return response()->json(['message' => 'Password updated. You may sign in.']);
@@ -146,6 +215,11 @@ class OfflinePasswordRecoveryController extends Controller
         return redirect()->route('login')->with('status', 'Password updated. You may sign in.');
     }
 
+    /**
+     * Approval must be authorized for the recovery request's school specifically.
+     * Membership alone is insufficient. Global permission without school scope is insufficient.
+     * Super-admin follows existing project convention (platform-wide).
+     */
     protected function authorizeSchoolAdmin(?User $user, School $school): void
     {
         if ($user === null) {
@@ -156,15 +230,20 @@ class OfflinePasswordRecoveryController extends Controller
             return;
         }
 
+        // School-scoped admin role for THIS school only.
         if (method_exists($user, 'hasRole') && $user->hasRole('admin', $school)) {
             return;
         }
 
-        // Fallback: membership + explicit permission if Laratrust roles unavailable in tests.
-        if ($user->schools()->where('schools.id', $school->id)->exists()
-            && method_exists($user, 'isAbleTo')
-            && $user->isAbleTo('password-recovery.approve')) {
-            return;
+        // Laratrust team/school-aware permission check when available.
+        if (method_exists($user, 'isAbleTo')) {
+            try {
+                if ($user->isAbleTo('password-recovery.approve', $school)) {
+                    return;
+                }
+            } catch (\Throwable) {
+                // Fall through — do not grant on exception.
+            }
         }
 
         abort(403, 'Not authorized to manage recovery for this school.');
