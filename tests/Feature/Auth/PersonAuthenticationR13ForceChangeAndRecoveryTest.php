@@ -34,6 +34,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        $this->withoutVite();
         $this->accounts = app(UserAccountService::class);
 
         config([
@@ -129,6 +130,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->accounts->setForcePasswordChange($user, true);
 
         $this->actingAs($user);
+        // Generic MFA marker (safe-device / prior challenge) is NOT purpose-bound proof.
         session(['auth.2fa_confirmed_at' => time()]);
 
         $response = $this->put('/password/force', [
@@ -136,7 +138,8 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
             'password_confirmation' => 'new-password-99',
         ]);
 
-        $response->assertSessionHasErrors();
+        // Middleware blocks force-change routes until force_change_mfa_proof_at is set.
+        $response->assertRedirect(route('2fa.challenge'));
         $user->refresh();
         $this->assertTrue($user->requiresPasswordChange());
         $this->assertTrue(Hash::check($password, $user->password));
@@ -172,27 +175,29 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $user = $this->enableMfa($user);
         $this->accounts->setForcePasswordChange($user, true);
 
-        // Establish a safe device via a normal challenge with remember, then force-change.
+        // Complete MFA once (may register safe device when remember=true).
         $this->post('/login', ['login' => 'safe_force', 'password' => $password]);
         $totp = $user->fresh()->makeTwoFactorCode();
         $this->post('/2fa/verify', ['code' => $totp, 'remember' => true]);
-        // Clear force proof and generic marker to simulate returning browser with safe device only.
+
+        // Simulate a later request: only safe-device trust / no purpose-bound force proof.
         session()->forget('auth.force_change_mfa_proof_at');
         session()->forget('auth.2fa_confirmed_at');
 
-        // Challenge must still be shown — safe device must not skip while force pending.
+        // Challenge must still be reachable and not redirected away (safe device must not skip).
         $this->get(route('2fa.challenge'))->assertOk();
 
-        // Generic marker alone must not allow force update.
+        // Generic 2fa_confirmed_at alone must not authorize forced password replacement.
         $this->withSession(['auth.2fa_confirmed_at' => time()])
             ->put('/password/force', [
                 'password' => 'should-fail-99',
                 'password_confirmation' => 'should-fail-99',
             ])
-            ->assertSessionHasErrors();
+            ->assertRedirect(route('2fa.challenge'));
 
         $user->refresh();
         $this->assertTrue($user->requiresPasswordChange());
+        $this->assertTrue(Hash::check($password, $user->password));
     }
 
     public function test_admin_require_password_change_does_not_alter_password_hash(): void
@@ -219,9 +224,6 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
 
         $identifier = ForcedPasswordChangeController::forceChangeOtpIdentifier($user, 'otp-force@test.com');
         $otp = app(Otp::class)->generate($identifier, 'numeric', 6, 10);
-        // Re-generate was from send — pull token from the last generate in send path by regenerating:
-        // send already generated; validate against package by generating is wrong. Instead read via second generate after clear.
-        // The package stores by identifier; send() already created one. Fetch by validating wrong then right is hard.
         // Generate a known code by calling generate again (invalidates prior) then verify that code.
         $known = app(Otp::class)->generate($identifier, 'numeric', 6, 10);
         $token = (string) ($known->token ?? $known->otp ?? '');
