@@ -164,21 +164,20 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $user = $this->makeActiveUser('recover_me', email: 'recover@example.com');
         $user->schools()->attach($school->id);
 
-        $a = $this->post('/password/offline-recovery', [
+        $a = $this->from('/login')->post('/password/offline-recovery', [
             'login' => 'recover_me',
             'school_id' => $school->id,
         ]);
-        $b = $this->post('/password/offline-recovery', [
+        $b = $this->from('/login')->post('/password/offline-recovery', [
             'login' => 'no_such_user_xyz',
             'school_id' => $school->id,
         ]);
 
         $a->assertSessionHasNoErrors();
         $b->assertSessionHasNoErrors();
-        $this->assertSame(
-            session('status'),
-            OfflinePasswordRecoveryService::GENERIC_INITIATE_MESSAGE
-        );
+        // Each public response must be non-enumerating (same generic status flash).
+        $a->assertSessionHas('status', OfflinePasswordRecoveryService::GENERIC_INITIATE_MESSAGE);
+        $b->assertSessionHas('status', OfflinePasswordRecoveryService::GENERIC_INITIATE_MESSAGE);
         $this->assertDatabaseHas('password_recovery_requests', [
             'user_id' => $user->id,
             'school_id' => $school->id,
