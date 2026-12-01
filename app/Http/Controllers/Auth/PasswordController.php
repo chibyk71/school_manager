@@ -93,16 +93,37 @@ class PasswordController extends Controller
                 ->log('Password updated successfully');
 
             // Voluntary change: keep current session; revoke other sessions/tokens.
-            app(SessionRevocationService::class)->revokeOtherSessionsAndTokens($user, $request->session()->getId(), $request);
+            $revocationOutcome = app(SessionRevocationService::class)->revokeOtherSessionsAndTokens(
+                $user,
+                $request->session()->getId(),
+                $request
+            );
+            activity()
+                ->performedOn($user)
+                ->causedBy($user)
+                ->withProperties([
+                    'school_id' => $school?->id,
+                    'revocation_outcome' => $revocationOutcome['outcome'],
+                    'revocation_details' => $revocationOutcome['details'],
+                ])
+                ->log('Password-update session revocation outcome');
 
             // Clear rate limiter
             $this->clearAttempts($throttleKey);
 
-            if ($request->expectsJson()) {
-                return response()->json(['message' => 'Password updated successfully.'], 200);
+            $status = 'Password updated successfully.';
+            if ($revocationOutcome['outcome'] !== SessionRevocationService::OUTCOME_COMPLETE) {
+                $status .= ' Other device sessions may still be active; sign out elsewhere if needed.';
             }
 
-            return redirect()->back()->with('status', 'Password updated successfully.');
+            if ($request->expectsJson()) {
+                return response()->json([
+                    'message' => $status,
+                    'revocation_outcome' => $revocationOutcome['outcome'],
+                ], 200);
+            }
+
+            return redirect()->back()->with('status', $status);
         } catch (ValidationException $e) {
             Log::warning("Password update validation failed for user ID {$user?->id}: {$e->getMessage()}");
             $this->incrementAttempts($throttleKey);

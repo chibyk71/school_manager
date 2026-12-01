@@ -159,13 +159,36 @@ class ForcedPasswordChangeController extends Controller
         self::clearProofs($request);
 
         $request->session()->regenerate();
-        $revocation->revokeOtherSessionsAndTokens($user, $request->session()->getId(), $request);
-
-        if ($request->expectsJson()) {
-            return response()->json(['message' => 'Password updated.']);
+        $revocationOutcome = $revocation->revokeOtherSessionsAndTokens(
+            $user,
+            $request->session()->getId(),
+            $request
+        );
+        // Mandatory replacement still completes; incomplete revocation is surfaced, not silent.
+        if ($revocationOutcome['outcome'] !== SessionRevocationService::OUTCOME_COMPLETE) {
+            \Illuminate\Support\Facades\Log::warning('Forced password change: other-session revocation incomplete', [
+                'user_id' => $user->id,
+                'outcome' => $revocationOutcome['outcome'],
+                'details' => $revocationOutcome['details'],
+            ]);
         }
 
-        return redirect()->intended(route('dashboard', absolute: false));
+        if ($request->expectsJson()) {
+            return response()->json([
+                'message' => 'Password updated.',
+                'revocation_outcome' => $revocationOutcome['outcome'],
+            ]);
+        }
+
+        $redirect = redirect()->intended(route('dashboard', absolute: false));
+        if ($revocationOutcome['outcome'] !== SessionRevocationService::OUTCOME_COMPLETE) {
+            $redirect = $redirect->with(
+                'status',
+                'Password updated. Other device sessions may still be active; sign out elsewhere if needed.'
+            );
+        }
+
+        return $redirect;
     }
 
     public function sendEmailOtp(Request $request): RedirectResponse|JsonResponse

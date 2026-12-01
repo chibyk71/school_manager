@@ -12,15 +12,15 @@ use Illuminate\Support\Facades\Schema;
  * Revoke other sessions and API tokens after credential-changing operations.
  *
  * Outcome codes:
- * - complete: every attempted *effective* operation succeeded
- * - partial: mix of success and skip/fail among supported targets
- * - failed: every attempted effective operation failed
- * - unsupported: no effective revocation mechanism available for this config
+ * - complete: every required, supportable mechanism succeeded
+ * - partial: mix of success and failure among required mechanisms
+ * - failed: every attempted required mechanism failed
+ * - incomplete_unsupported: a required authentication store cannot be revoked with
+ *   the configured backend (e.g. file/cookie session driver). Must not be treated
+ *   as successful cleanup for offline recovery.
  *
- * A database `sessions` table is only counted when the session driver is `database`.
- * DeviceTracker finish is only counted as success when rows were actually updated
- * (or finish-all ran); skipping because the current device session UUID is unknown
- * is recorded as `skipped_unknown_current_device`, not success.
+ * Laravel sessions are only deleted when session.driver is `database`, using
+ * config('session.table') and config('session.connection').
  */
 class SessionRevocationService
 {
@@ -30,7 +30,10 @@ class SessionRevocationService
 
     public const OUTCOME_FAILED = 'failed';
 
-    public const OUTCOME_UNSUPPORTED = 'unsupported';
+    /** @deprecated Prefer OUTCOME_INCOMPLETE_UNSUPPORTED for recovery fail-closed. */
+    public const OUTCOME_UNSUPPORTED = 'incomplete_unsupported';
+
+    public const OUTCOME_INCOMPLETE_UNSUPPORTED = 'incomplete_unsupported';
 
     /**
      * @return array{outcome: string, details: array<string, string>}
@@ -41,6 +44,8 @@ class SessionRevocationService
     }
 
     /**
+     * Offline recovery: revoke every server-side session and device record.
+     *
      * @return array{outcome: string, details: array<string, string>}
      */
     public function revokeAllSessionsAndTokens(User $user, ?Request $request = null): array
@@ -49,40 +54,64 @@ class SessionRevocationService
     }
 
     /**
+     * True when the outcome is acceptable for offline recovery completion.
+     * Unsupported session backends are never acceptable for recovery.
+     */
+    public static function isRecoveryEligible(array $outcome): bool
+    {
+        return ($outcome['outcome'] ?? '') === self::OUTCOME_COMPLETE;
+    }
+
+    /**
      * @return array{outcome: string, details: array<string, string>}
      */
     protected function run(User $user, ?string $preserveLaravelSessionId, bool $finishAllDevices, ?Request $request): array
     {
         $details = [];
-        $effectiveAttempts = 0;
+        $requiredAttempts = 0;
         $succeeded = 0;
         $failed = 0;
+        $hasUnsupportedRequired = false;
 
         $driver = (string) config('session.driver', 'file');
+        $sessionTable = (string) config('session.table', 'sessions');
+        $sessionConnection = config('session.connection');
 
-        if ($driver === 'database' && Schema::hasTable('sessions')) {
-            $effectiveAttempts++;
-            try {
-                $q = DB::table('sessions')->where('user_id', $user->id);
-                if ($preserveLaravelSessionId !== null && $preserveLaravelSessionId !== '') {
-                    $q->where('id', '!=', $preserveLaravelSessionId);
+        if ($driver === 'database') {
+            $conn = $sessionConnection ? DB::connection($sessionConnection) : DB::connection();
+            if (Schema::connection($conn->getName())->hasTable($sessionTable)) {
+                $requiredAttempts++;
+                try {
+                    $q = $conn->table($sessionTable)->where('user_id', $user->id);
+                    if ($preserveLaravelSessionId !== null && $preserveLaravelSessionId !== '') {
+                        $q->where('id', '!=', $preserveLaravelSessionId);
+                    }
+                    $q->delete();
+                    $details['laravel_sessions'] = 'ok';
+                    $succeeded++;
+                } catch (\Throwable $e) {
+                    $details['laravel_sessions'] = 'failed';
+                    $failed++;
+                    Log::warning('Session revocation (sessions table) failed', [
+                        'exception' => $e::class,
+                        'table' => $sessionTable,
+                        'connection' => $conn->getName(),
+                    ]);
                 }
-                $q->delete();
-                $details['laravel_sessions'] = 'ok';
-                $succeeded++;
-            } catch (\Throwable $e) {
-                $details['laravel_sessions'] = 'failed';
-                $failed++;
-                Log::warning('Session revocation (sessions table) failed', ['exception' => $e::class]);
+            } else {
+                // Driver says database but table missing — required mechanism unavailable.
+                $hasUnsupportedRequired = true;
+                $details['laravel_sessions'] = 'table_absent:'.$sessionTable;
             }
         } else {
-            $details['laravel_sessions'] = $driver === 'database'
-                ? 'table_absent'
-                : 'unsupported_driver:'.$driver;
+            // Non-enumerable session backends cannot revoke peer sessions.
+            // This is a required capability gap for offline recovery.
+            $hasUnsupportedRequired = true;
+            $details['laravel_sessions'] = 'unsupported_driver:'.$driver;
         }
 
         if (Schema::hasTable('personal_access_tokens')) {
-            $effectiveAttempts++;
+            $requiredAttempts++;
             try {
                 DB::table('personal_access_tokens')
                     ->where('tokenable_type', User::class)
@@ -104,15 +133,15 @@ class SessionRevocationService
                 $deviceResult = $this->finishDeviceSessions($user, $finishAllDevices, $request);
                 $details['device_sessions'] = $deviceResult;
                 if ($deviceResult === 'ok') {
-                    $effectiveAttempts++;
+                    $requiredAttempts++;
                     $succeeded++;
                 } elseif ($deviceResult === 'failed') {
-                    $effectiveAttempts++;
+                    $requiredAttempts++;
                     $failed++;
                 }
-                // skipped_* is neither success nor failure of an effective operation
+                // skipped_* is not counted as success for preserve-current flows
             } catch (\Throwable $e) {
-                $effectiveAttempts++;
+                $requiredAttempts++;
                 $details['device_sessions'] = 'failed';
                 $failed++;
                 Log::warning('Session revocation (device_sessions) failed', ['exception' => $e::class]);
@@ -121,10 +150,23 @@ class SessionRevocationService
             $details['device_sessions'] = 'absent';
         }
 
-        if ($effectiveAttempts === 0) {
-            return ['outcome' => self::OUTCOME_UNSUPPORTED, 'details' => $details];
+        if ($hasUnsupportedRequired) {
+            // Peer Laravel sessions cannot be enumerated/revoked with this driver.
+            if ($succeeded > 0 && $failed === 0) {
+                return ['outcome' => self::OUTCOME_INCOMPLETE_UNSUPPORTED, 'details' => $details];
+            }
+            if ($failed > 0) {
+                return ['outcome' => self::OUTCOME_PARTIAL, 'details' => $details];
+            }
+
+            return ['outcome' => self::OUTCOME_INCOMPLETE_UNSUPPORTED, 'details' => $details];
         }
-        if ($failed === 0 && $succeeded === $effectiveAttempts) {
+
+        if ($requiredAttempts === 0) {
+            // No session table, no sanctum, no device_sessions, but driver was database with missing table already handled.
+            return ['outcome' => self::OUTCOME_INCOMPLETE_UNSUPPORTED, 'details' => $details];
+        }
+        if ($failed === 0 && $succeeded === $requiredAttempts) {
             return ['outcome' => self::OUTCOME_COMPLETE, 'details' => $details];
         }
         if ($succeeded === 0 && $failed > 0) {
@@ -135,11 +177,7 @@ class SessionRevocationService
     }
 
     /**
-     * DeviceTracker session UUID is transported via cookie/header named by
-     * config('devices.transports.session_id.parameter') (default laravel_session_id).
-     * That UUID is device_sessions.uuid — not the Laravel session id.
-     *
-     * @return string ok|skipped_unknown_current_device|skipped_no_rows|failed
+     * @return string ok|skipped_unknown_current_device|failed
      */
     protected function finishDeviceSessions(User $user, bool $finishAll, ?Request $request): string
     {
@@ -154,19 +192,18 @@ class SessionRevocationService
             $param = (string) config('devices.transports.session_id.parameter', 'laravel_session_id');
             $current = $request->cookie($param) ?? $request->header($param) ?? null;
             if (! is_string($current) || $current === '') {
-                // Do not finish every row — that would kill the current device session.
                 return 'skipped_unknown_current_device';
             }
             $q->where('uuid', '!=', $current);
         }
 
         $now = now();
-        $affected = $q->update([
+        $q->update([
             'finished_at' => $now,
             'status' => 'finished',
             'last_activity_at' => $now,
         ]);
 
-        return $affected >= 0 ? 'ok' : 'failed';
+        return 'ok';
     }
 }

@@ -309,6 +309,9 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
 
     public function test_offline_recovery_admin_cannot_obtain_capability_holder_redeems(): void
     {
+        // Offline recovery requires a revocable session backend (database driver).
+        config(['session.driver' => 'database', 'session.table' => 'sessions']);
+
         $school = School::factory()->create();
         $holder = $this->makeActiveUser('holder_rec', 'old-password-1', 'holder@example.com');
         $holder->schools()->attach($school->id);
@@ -381,7 +384,9 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $req = PasswordRecoveryRequest::query()->where('user_id', $user->id)->firstOrFail();
 
         $this->actingAs($user);
-        $this->postJson(route('password.offline.approve', $req))->assertStatus(422);
+        $this->postJson(route('password.offline.approve', $req), [
+            'identity_verification_method' => 'in_person_id',
+        ])->assertStatus(422);
     }
 
     public function test_offline_recovery_rejects_cross_school_admin(): void
@@ -440,7 +445,9 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         ]);
         $req = PasswordRecoveryRequest::query()->where('user_id', $holder->id)->firstOrFail();
         $this->actingAs($admin);
-        $this->postJson(route('password.offline.approve', $req))->assertOk();
+        $this->postJson(route('password.offline.approve', $req), [
+            'identity_verification_method' => 'in_person_id',
+        ])->assertOk();
         $this->post('/logout');
 
         // Fresh session without initiator bag — must fail.
@@ -477,4 +484,44 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->assertTrue($user->fresh()->requiresPasswordChange());
         $this->assertTrue(Hash::check($password, $user->fresh()->password));
     }
+
+    public function test_offline_recovery_fails_closed_when_session_driver_unsupported(): void
+    {
+        config(['session.driver' => 'array']);
+
+        $school = School::factory()->create();
+        $holder = $this->makeActiveUser('unsup_rec', 'old-password-1', 'unsup@example.com');
+        $holder->schools()->attach($school->id);
+        $admin = $this->makeActiveUser('admin_unsup', email: 'admin-unsup@example.com');
+        $admin->schools()->attach($school->id);
+        $this->grantAdminRole($admin, $school);
+
+        $this->from('/login')->post('/password/offline-recovery', [
+            'login' => 'unsup_rec',
+            'school_id' => $school->id,
+        ]);
+        $bag = session(OfflinePasswordRecoveryService::INITIATOR_SESSION_KEY);
+        $req = PasswordRecoveryRequest::query()->where('user_id', $holder->id)->firstOrFail();
+
+        $this->actingAs($admin);
+        $this->postJson(route('password.offline.approve', $req), [
+            'identity_verification_method' => 'in_person_id',
+        ])->assertOk();
+        $this->post('/logout');
+
+        $this->withSession([
+            OfflinePasswordRecoveryService::INITIATOR_SESSION_KEY => $bag,
+        ])->post('/password/offline-recovery/redeem', [
+            'password' => 'should-not-apply-1',
+            'password_confirmation' => 'should-not-apply-1',
+        ])->assertSessionHasErrors();
+
+        $this->assertTrue(Hash::check('old-password-1', $holder->fresh()->password));
+        $req->refresh();
+        $this->assertSame('approved', $req->status);
+        $this->assertNotNull($req->revocation_attempted_at);
+        $this->assertNotEquals('complete', $req->revocation_outcome);
+        $this->assertNotNull($req->initiator_token_hash);
+    }
+
 }
