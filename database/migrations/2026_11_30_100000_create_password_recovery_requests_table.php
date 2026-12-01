@@ -59,15 +59,21 @@ return new class extends Migration
         $driver = Schema::getConnection()->getDriverName();
 
         if (in_array($driver, ['mysql', 'mariadb'], true)) {
+            // Generated marker is 1 for active rows, NULL for inactive (multiple NULLs allowed in unique index).
             DB::statement(
-                "ALTER TABLE password_recovery_requests\n                 ADD COLUMN active_marker TINYINT\n                 GENERATED ALWAYS AS (CASE WHEN status IN ('pending','approved') THEN 1 ELSE NULL END) VIRTUAL"
+                "ALTER TABLE password_recovery_requests
+                 ADD COLUMN active_marker TINYINT
+                 GENERATED ALWAYS AS (CASE WHEN status IN ('pending','approved') THEN 1 ELSE NULL END) VIRTUAL"
             );
             DB::statement(
-                'CREATE UNIQUE INDEX password_recovery_requests_active_unique\n                 ON password_recovery_requests (user_id, school_id, active_marker)'
+                'CREATE UNIQUE INDEX password_recovery_requests_active_unique
+                 ON password_recovery_requests (user_id, school_id, active_marker)'
             );
         } elseif (in_array($driver, ['pgsql', 'sqlite'], true)) {
             DB::statement(
-                "CREATE UNIQUE INDEX password_recovery_requests_active_unique\n                 ON password_recovery_requests (user_id, school_id)\n                 WHERE status IN ('pending', 'approved')"
+                "CREATE UNIQUE INDEX password_recovery_requests_active_unique
+                 ON password_recovery_requests (user_id, school_id)
+                 WHERE status IN ('pending', 'approved')"
             );
         } else {
             throw new \RuntimeException(

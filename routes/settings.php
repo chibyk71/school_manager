@@ -64,7 +64,7 @@ Route::prefix('admin')->middleware(['auth'])->group(function () {
 // ===================================================================
 // Settings → Website & Branding
 // ===================================================================
-Route::prefix('settings/website')->name('settings.website.')->group(function () {
+Route::prefix('settings/website')->name('settings.website.')->middleware(['auth'])->group(function () {
     Route::get('company', [CompanySettingsController::class, 'index'])->name('company');
     Route::post('company', [CompanySettingsController::class, 'store'])->name('company.store');
 
@@ -87,7 +87,7 @@ Route::prefix('settings/website')->name('settings.website.')->group(function () 
 // ===================================================================
 // Settings → General
 // ===================================================================
-Route::prefix('settings/general')->name('settings.general.')->group(function () {
+Route::prefix('settings/general')->name('settings.general.')->middleware(['auth'])->group(function () {
     Route::get('profile', function (string $school) {
         $school = GetSchoolModel()?->id ?? $school;
 
@@ -114,7 +114,7 @@ Route::prefix('settings/general')->name('settings.general.')->group(function () 
 // ===================================================================
 // Settings → Financial
 // ===================================================================
-Route::prefix('settings/financial')->name('settings.financial.')->group(function () {
+Route::prefix('settings/financial')->name('settings.financial.')->middleware(['auth'])->group(function () {
     Route::get('gateways', [PaymentGatewaysController::class, 'index'])->name('gateways');
     Route::post('gateways', [PaymentGatewaysController::class, 'store'])->name('gateways.store');
 
@@ -135,7 +135,7 @@ Route::prefix('settings/financial')->name('settings.financial.')->group(function
 // ===================================================================
 // Settings → Academic
 // ===================================================================
-Route::prefix('settings/academic')->name('settings.academic.')->group(function () {
+Route::prefix('settings/academic')->name('settings.academic.')->middleware(['auth'])->group(function () {
     Route::get('/session/rules', [AcademicSessionSettingsController::class, 'index'])->name('session.rules');
     Route::post('/session/rules', [AcademicSessionSettingsController::class, 'store'])->name('session.rules');
 
@@ -210,7 +210,7 @@ Route::prefix('settings/academic')->name('settings.academic.')->group(function (
 // ===================================================================
 // Settings → App & Customization
 // ===================================================================
-Route::prefix('settings/system')->name('settings.system.')->group(function () {
+Route::prefix('settings/system')->name('settings.system.')->middleware(['auth'])->group(function () {
     Route::get('invoice', [InvoiceSettingsController::class, 'index'])->name('invoice');
     Route::post('invoice', [InvoiceSettingsController::class, 'store'])->name('invoice.store');
 
@@ -248,7 +248,7 @@ Route::prefix('settings/system')->name('settings.system.')->group(function () {
 // ===================================================================
 // Settings → Communication
 // ===================================================================
-Route::prefix('settings/communication')->name('settings.communication.')->group(function () {
+Route::prefix('settings/communication')->name('settings.communication.')->middleware(['auth'])->group(function () {
     Route::get('email', [EmailSettingsController::class, 'index'])->name('email');
     Route::post('email', [EmailSettingsController::class, 'store'])->name('email.store');
     Route::get('email-templates', [EmailTemplatesController::class, 'index'])->name('email_templates');
@@ -262,7 +262,7 @@ Route::prefix('settings/communication')->name('settings.communication.')->group(
 // ===================================================================
 // Settings → Advanced
 // ===================================================================
-Route::prefix('settings/advanced')->name('settings.advanced.')->group(function () {
+Route::prefix('settings/advanced')->name('settings.advanced.')->middleware(['auth'])->group(function () {
     Route::get('storage', [StorageSettingsController::class, 'index'])->name('storage');
     Route::post('storage', [StorageSettingsController::class, 'store'])->name('storage.store');
     Route::get('maintenance', [MaintenanceSettingsController::class, 'index'])->name('maintenance');

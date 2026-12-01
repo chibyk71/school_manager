@@ -11,23 +11,16 @@ use Illuminate\Support\Facades\Schema;
 /**
  * Revoke other sessions and API tokens after credential-changing operations.
  *
- * Supported mechanisms:
- * - Laravel database session driver: delete rows in `sessions` for this user_id
- *   (optionally preserving the current Laravel session id).
- * - Sanctum personal access tokens when the table exists.
- * - DeviceTracker `device_sessions`: finish rows for this user, excluding the
- *   DeviceTracker session UUID from the request cookie (parameter
- *   config('devices.transports.session_id.parameter'), default laravel_session_id).
- *   device_sessions.uuid is the DeviceTracker session id — not the Laravel session id.
+ * Outcome codes:
+ * - complete: every attempted *effective* operation succeeded
+ * - partial: mix of success and skip/fail among supported targets
+ * - failed: every attempted effective operation failed
+ * - unsupported: no effective revocation mechanism available for this config
  *
- * Outcome codes (truthful reporting):
- * - complete: every attempted supported operation succeeded
- * - partial: at least one supported operation failed or was skipped due to driver limits
- * - failed: a required operation threw and nothing useful was revoked
- * - unsupported: no supported store exists (e.g. file sessions + no device_sessions)
- *
- * Limitations: file/cookie Laravel session drivers cannot enumerate other server-side
- * sessions; those clients remain until natural expiry.
+ * A database `sessions` table is only counted when the session driver is `database`.
+ * DeviceTracker finish is only counted as success when rows were actually updated
+ * (or finish-all ran); skipping because the current device session UUID is unknown
+ * is recorded as `skipped_unknown_current_device`, not success.
  */
 class SessionRevocationService
 {
@@ -48,8 +41,6 @@ class SessionRevocationService
     }
 
     /**
-     * Offline recovery: revoke every server-side session and device record.
-     *
      * @return array{outcome: string, details: array<string, string>}
      */
     public function revokeAllSessionsAndTokens(User $user, ?Request $request = null): array
@@ -63,13 +54,14 @@ class SessionRevocationService
     protected function run(User $user, ?string $preserveLaravelSessionId, bool $finishAllDevices, ?Request $request): array
     {
         $details = [];
-        $attempted = 0;
+        $effectiveAttempts = 0;
         $succeeded = 0;
         $failed = 0;
 
-        // Laravel sessions table
-        if (Schema::hasTable('sessions')) {
-            $attempted++;
+        $driver = (string) config('session.driver', 'file');
+
+        if ($driver === 'database' && Schema::hasTable('sessions')) {
+            $effectiveAttempts++;
             try {
                 $q = DB::table('sessions')->where('user_id', $user->id);
                 if ($preserveLaravelSessionId !== null && $preserveLaravelSessionId !== '') {
@@ -79,17 +71,18 @@ class SessionRevocationService
                 $details['laravel_sessions'] = 'ok';
                 $succeeded++;
             } catch (\Throwable $e) {
-                $details['laravel_sessions'] = 'failed: '.$e->getMessage();
+                $details['laravel_sessions'] = 'failed';
                 $failed++;
-                Log::warning('Session revocation (sessions table) failed: '.$e->getMessage());
+                Log::warning('Session revocation (sessions table) failed', ['exception' => $e::class]);
             }
         } else {
-            $details['laravel_sessions'] = 'unsupported_or_absent';
+            $details['laravel_sessions'] = $driver === 'database'
+                ? 'table_absent'
+                : 'unsupported_driver:'.$driver;
         }
 
-        // Sanctum
         if (Schema::hasTable('personal_access_tokens')) {
-            $attempted++;
+            $effectiveAttempts++;
             try {
                 DB::table('personal_access_tokens')
                     ->where('tokenable_type', User::class)
@@ -98,34 +91,40 @@ class SessionRevocationService
                 $details['sanctum_tokens'] = 'ok';
                 $succeeded++;
             } catch (\Throwable $e) {
-                $details['sanctum_tokens'] = 'failed: '.$e->getMessage();
+                $details['sanctum_tokens'] = 'failed';
                 $failed++;
-                Log::warning('Session revocation (Sanctum tokens) failed: '.$e->getMessage());
+                Log::warning('Session revocation (Sanctum tokens) failed', ['exception' => $e::class]);
             }
         } else {
             $details['sanctum_tokens'] = 'absent';
         }
 
-        // DeviceTracker device_sessions (uuid = DeviceTracker session id from cookie)
         if (Schema::hasTable('device_sessions')) {
-            $attempted++;
             try {
-                $this->finishDeviceSessions($user, $finishAllDevices, $request);
-                $details['device_sessions'] = 'ok';
-                $succeeded++;
+                $deviceResult = $this->finishDeviceSessions($user, $finishAllDevices, $request);
+                $details['device_sessions'] = $deviceResult;
+                if ($deviceResult === 'ok') {
+                    $effectiveAttempts++;
+                    $succeeded++;
+                } elseif ($deviceResult === 'failed') {
+                    $effectiveAttempts++;
+                    $failed++;
+                }
+                // skipped_* is neither success nor failure of an effective operation
             } catch (\Throwable $e) {
-                $details['device_sessions'] = 'failed: '.$e->getMessage();
+                $effectiveAttempts++;
+                $details['device_sessions'] = 'failed';
                 $failed++;
-                Log::warning('Session revocation (device_sessions) failed: '.$e->getMessage());
+                Log::warning('Session revocation (device_sessions) failed', ['exception' => $e::class]);
             }
         } else {
             $details['device_sessions'] = 'absent';
         }
 
-        if ($attempted === 0) {
+        if ($effectiveAttempts === 0) {
             return ['outcome' => self::OUTCOME_UNSUPPORTED, 'details' => $details];
         }
-        if ($failed === 0 && $succeeded === $attempted) {
+        if ($failed === 0 && $succeeded === $effectiveAttempts) {
             return ['outcome' => self::OUTCOME_COMPLETE, 'details' => $details];
         }
         if ($succeeded === 0 && $failed > 0) {
@@ -136,37 +135,38 @@ class SessionRevocationService
     }
 
     /**
-     * DeviceTracker stores its own session UUID on device_sessions.uuid and transports
-     * it via the cookie named in config devices.transports.session_id.parameter
-     * (default: laravel_session_id). That is distinct from Laravel's session id.
+     * DeviceTracker session UUID is transported via cookie/header named by
+     * config('devices.transports.session_id.parameter') (default laravel_session_id).
+     * That UUID is device_sessions.uuid — not the Laravel session id.
+     *
+     * @return string ok|skipped_unknown_current_device|skipped_no_rows|failed
      */
-    protected function finishDeviceSessions(User $user, bool $finishAll, ?Request $request): void
+    protected function finishDeviceSessions(User $user, bool $finishAll, ?Request $request): string
     {
         $q = DB::table('device_sessions')
             ->where('user_id', $user->id)
             ->whereNull('finished_at');
 
-        if (! $finishAll && $request !== null) {
+        if (! $finishAll) {
+            if ($request === null) {
+                return 'skipped_unknown_current_device';
+            }
             $param = (string) config('devices.transports.session_id.parameter', 'laravel_session_id');
-            $currentDeviceSessionUuid = $request->cookie($param)
-                ?? $request->header($param)
-                ?? null;
-            if (is_string($currentDeviceSessionUuid) && $currentDeviceSessionUuid !== '') {
-                $q->where('uuid', '!=', $currentDeviceSessionUuid);
+            $current = $request->cookie($param) ?? $request->header($param) ?? null;
+            if (! is_string($current) || $current === '') {
+                // Do not finish every row — that would kill the current device session.
+                return 'skipped_unknown_current_device';
             }
-            // If we cannot identify the current DeviceTracker session, do not finish all
-            // rows — that would kill the current device record. Leave them intact and
-            // rely on Laravel session + token revocation for the security boundary.
-            else {
-                return;
-            }
+            $q->where('uuid', '!=', $current);
         }
 
         $now = now();
-        $q->update([
+        $affected = $q->update([
             'finished_at' => $now,
             'status' => 'finished',
             'last_activity_at' => $now,
         ]);
+
+        return $affected >= 0 ? 'ok' : 'failed';
     }
 }
