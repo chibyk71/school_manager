@@ -115,6 +115,9 @@ Route::middleware('auth')->group(function () {
         });
 });
 
+
+// Operational modules — require authentication (policies/gates still apply).
+Route::middleware('auth')->group(function () {
 // ─── Exams ────────────────────────────────────────────────────────────────────
 Route::prefix('exams')
     ->name('exams.')
@@ -405,14 +408,17 @@ Route::delete('/hostels/{hostel}/rooms/{hostelRoom}/assignments', [HostelAssignm
 Route::get('/notifications/history', [NotificationLogController::class, 'index'])
     ->name('notifications.history');
 
+
+    require __DIR__ . '/options.php';
+    require __DIR__ . '/settings.php';
+    require __DIR__ . '/employee_management.php';
+    require __DIR__ . '/promotion.php';
+    require __DIR__ . '/enrollment.php';
+    require __DIR__ . '/user_management.php';
+    require __DIR__ . '/lifecycle.php';
+    require __DIR__ . '/address.php';
+    require __DIR__ . '/file_manager.php';
+});
+
 require __DIR__ . '/auth.php';
-require __DIR__ . '/user_management.php';
-require __DIR__ . '/options.php';
-require __DIR__ . '/settings.php';
-require __DIR__ . '/employee_management.php';
-require __DIR__ . '/promotion.php';
 require __DIR__ . '/applications.php';
-require __DIR__ . '/enrollment.php';
-require __DIR__ . '/lifecycle.php';
-require __DIR__ . '/address.php';
-require __DIR__ . '/file_manager.php';

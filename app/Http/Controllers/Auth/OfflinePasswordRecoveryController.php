@@ -135,14 +135,14 @@ class OfflinePasswordRecoveryController extends Controller
         RateLimiter::hit($throttleKey, 60);
 
         $validated = $request->validate([
-            'identity_verification_method' => ['nullable', 'string', 'max:64'],
+            'identity_verification_method' => ['required', 'string', 'max:64'],
             'identity_verification_notes' => ['nullable', 'string', 'max:2000'],
         ]);
 
         $result = $this->recovery->approve(
             $passwordRecoveryRequest,
             $user,
-            $validated['identity_verification_method'] ?? null,
+            $validated['identity_verification_method'],
             $validated['identity_verification_notes'] ?? null,
         );
 
@@ -216,22 +216,30 @@ class OfflinePasswordRecoveryController extends Controller
      * Membership alone is insufficient. Global permission without school scope is insufficient.
      * Super-admin follows existing project convention (platform-wide).
      */
+    /**
+     * School-scoped authorization only. Global super-admin override is intentionally
+     * not applied here — recovery must be authorized for the request's school.
+     * Requires membership in the school plus admin role or an explicit
+     * password-recovery.approve permission scoped to that school.
+     */
     protected function authorizeSchoolAdmin(?User $user, School $school): void
     {
         if ($user === null) {
             abort(403);
         }
 
-        if (method_exists($user, 'hasRole') && $user->hasRole('super-admin')) {
-            return;
+        // Must belong to the school (explicit membership).
+        $belongs = $user->schools()->where('schools.id', $school->id)->exists();
+        if (! $belongs) {
+            abort(403, 'Not authorized to manage recovery for this school.');
         }
 
-        // School-scoped admin role for THIS school only.
+        // School-scoped admin role for THIS school.
         if (method_exists($user, 'hasRole') && $user->hasRole('admin', $school)) {
             return;
         }
 
-        // Laratrust team/school-aware permission check when available.
+        // Explicit school-scoped permission when available.
         if (method_exists($user, 'isAbleTo')) {
             try {
                 if ($user->isAbleTo('password-recovery.approve', $school)) {

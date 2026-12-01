@@ -4,6 +4,8 @@ use App\Http\Controllers\Student\EnrollmentController;
 use App\Http\Controllers\Student\PlacementController;
 use Illuminate\Support\Facades\Route;
 
+
+Route::middleware(['auth'])->group(function () {
 Route::prefix('enrollments')->name('enrollments.')->group(function () {
     Route::get('/', [EnrollmentController::class, 'index'])->name('index');
     Route::get('profiles/search', [EnrollmentController::class, 'searchProfiles'])->name('profiles.search');
@@ -25,4 +27,6 @@ Route::prefix('placements')->name('placements.')->group(function () {
     Route::post('change-class/{student}', [PlacementController::class, 'changeClass'])->name('change-class');
     Route::post('regenerate-registration/{student}', [PlacementController::class, 'regenerateRegistration'])->name('regenerate');
     Route::get('history/{student}', [PlacementController::class, 'history'])->name('history');
+});
+
 });

@@ -6,6 +6,7 @@ use App\Models\Auth\PasswordRecoveryRequest;
 use App\Models\School;
 use App\Models\User;
 use App\Services\UserManagement\UserAccountService;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -17,13 +18,13 @@ use Illuminate\Validation\ValidationException;
  * Offline identity-verified password recovery.
  *
  * Handoff: initiator token is session-bound only. Administrators never receive it.
- * Redemption requires the initiating session bag (request_id + token), not a posted capability.
+ * Redemption requires the initiating session bag (request_id + token).
  *
- * Active uniqueness: partial unique index on (user_id, school_id) WHERE status IN (pending, approved)
- * plus transactional lockForUpdate. Query-level checks alone are not the guarantee.
+ * Active uniqueness: MySQL generated active_marker unique index / partial unique
+ * on SQLite/pgsql + transactional lockForUpdate. Unique collisions are handled
+ * narrowly; unrelated DB failures are rethrown.
  *
- * Dual approval: DISABLED until Authorization domain defines privileged accounts.
- * requiresDualApproval() always returns false; single school-scoped approval is sufficient.
+ * Dual approval: DISABLED until Authorization defines privileged accounts.
  */
 class OfflinePasswordRecoveryService
 {
@@ -92,11 +93,30 @@ class OfflinePasswordRecoveryService
                     'initiator_token_plain' => $plain,
                 ];
             });
-        } catch (\Illuminate\Database\QueryException $e) {
-            // Unique partial index collision under concurrency — treat as existing active request.
-            Log::info('Offline recovery initiate uniqueness collision', ['message' => $e->getMessage()]);
+        } catch (QueryException $e) {
+            if ($this->isActiveUniquenessViolation($e)) {
+                Log::info('Offline recovery initiate uniqueness collision', [
+                    'user_id' => $account->id,
+                    'school_id' => $school->id,
+                ]);
 
-            return ['message' => $message, 'request_id' => null, 'initiator_token_plain' => null];
+                $existing = PasswordRecoveryRequest::query()
+                    ->where('user_id', $account->id)
+                    ->where('school_id', $school->id)
+                    ->whereIn('status', [
+                        PasswordRecoveryRequest::STATUS_PENDING,
+                        PasswordRecoveryRequest::STATUS_APPROVED,
+                    ])
+                    ->first();
+
+                return [
+                    'message' => $message,
+                    'request_id' => $existing?->id,
+                    'initiator_token_plain' => null,
+                ];
+            }
+
+            throw $e;
         }
     }
 
@@ -106,10 +126,17 @@ class OfflinePasswordRecoveryService
     public function approve(
         PasswordRecoveryRequest $request,
         User $approver,
-        ?string $verificationMethod = null,
+        string $verificationMethod,
         ?string $notes = null,
     ): array {
-        return DB::transaction(function () use ($request, $approver, $verificationMethod, $notes) {
+        $method = trim($verificationMethod);
+        if ($method === '') {
+            throw ValidationException::withMessages([
+                'identity_verification_method' => 'Identity verification method is required.',
+            ]);
+        }
+
+        return DB::transaction(function () use ($request, $approver, $method, $notes) {
             $locked = PasswordRecoveryRequest::query()->whereKey($request->id)->lockForUpdate()->firstOrFail();
             $this->expireIfNeeded($locked);
             $locked->refresh();
@@ -124,20 +151,14 @@ class OfflinePasswordRecoveryService
                 throw ValidationException::withMessages(['request' => 'Self-approval is not permitted.']);
             }
 
-            // Dual approval is intentionally disabled until product defines privileged accounts.
-            // Single distinct school-scoped approver is required.
-            if ($locked->approval_count === 0) {
-                $locked->first_approver_id = $approver->id;
-                $locked->first_approved_at = now();
-                $locked->first_verification_method = $verificationMethod;
-                $locked->first_verification_notes = $notes;
-                $locked->approval_count = 1;
-                $locked->status = PasswordRecoveryRequest::STATUS_APPROVED;
-                $locked->expires_at = now()->addHours(self::APPROVED_TTL_HOURS);
-            } else {
-                throw ValidationException::withMessages(['request' => 'No further approval is required.']);
-            }
-
+            // Dual approval disabled pending product decision on privileged accounts.
+            $locked->first_approver_id = $approver->id;
+            $locked->first_approved_at = now();
+            $locked->first_verification_method = $method;
+            $locked->first_verification_notes = $notes;
+            $locked->approval_count = 1;
+            $locked->status = PasswordRecoveryRequest::STATUS_APPROVED;
+            $locked->expires_at = now()->addHours(self::APPROVED_TTL_HOURS);
             $locked->save();
 
             return ['request' => $locked->fresh(), 'fully_approved' => true];
@@ -165,8 +186,8 @@ class OfflinePasswordRecoveryService
     }
 
     /**
-     * Redeem using the initiating session bag only (request_id + token).
-     * No posted capability alternative.
+     * Redeem using the initiating session bag only.
+     * Password is not committed if required revocation fails.
      */
     public function redeemFromInitiatorSession(array $sessionBag, string $newPassword, ?Request $httpRequest = null): User
     {
@@ -174,7 +195,7 @@ class OfflinePasswordRecoveryService
         $requestId = $sessionBag['request_id'] ?? null;
         if (! is_string($token) || $token === '' || ! is_string($requestId) || $requestId === '') {
             throw ValidationException::withMessages([
-                'capability' => 'Recovery must be completed from the original initiating browser session.',
+                'password' => 'Recovery must be completed from the original initiating browser session.',
             ]);
         }
 
@@ -186,7 +207,7 @@ class OfflinePasswordRecoveryService
 
             if ($match === null) {
                 throw ValidationException::withMessages([
-                    'capability' => 'Invalid or expired recovery credential.',
+                    'password' => 'Invalid or expired recovery credential.',
                 ]);
             }
 
@@ -195,19 +216,36 @@ class OfflinePasswordRecoveryService
 
             if ($match->status !== PasswordRecoveryRequest::STATUS_APPROVED) {
                 throw ValidationException::withMessages([
-                    'capability' => 'Invalid or expired recovery credential.',
+                    'password' => 'Invalid or expired recovery credential.',
                 ]);
             }
 
             if (! $match->initiator_token_hash || ! Hash::check($token, $match->initiator_token_hash)) {
                 throw ValidationException::withMessages([
-                    'capability' => 'Invalid or expired recovery credential.',
+                    'password' => 'Invalid or expired recovery credential.',
                 ]);
             }
 
             $user = User::query()->whereKey($match->user_id)->lockForUpdate()->firstOrFail();
             if (! $user->canAuthenticate()) {
-                throw ValidationException::withMessages(['capability' => 'Account is not eligible to recover.']);
+                throw ValidationException::withMessages(['password' => 'Account is not eligible to recover.']);
+            }
+
+            // Revoke first; only persist password + redeem when revocation is complete.
+            $outcome = $this->revocation->revokeAllSessionsAndTokens($user, $httpRequest);
+            $match->revocation_attempted_at = now();
+            $match->revocation_outcome = $outcome['outcome'];
+            $match->revocation_details = $outcome['details'];
+
+            if ($outcome['outcome'] !== SessionRevocationService::OUTCOME_COMPLETE
+                && $outcome['outcome'] !== SessionRevocationService::OUTCOME_UNSUPPORTED
+            ) {
+                // UNSUPPORTED (e.g. file sessions, no device table) is acceptable when no
+                // effective store exists; PARTIAL/FAILED means a supported operation failed.
+                $match->save();
+                throw ValidationException::withMessages([
+                    'password' => 'Password recovery could not complete session revocation. Contact an administrator.',
+                ]);
             }
 
             $user->forceFill([
@@ -216,14 +254,9 @@ class OfflinePasswordRecoveryService
             ])->save();
             $this->accounts->setForcePasswordChange($user->fresh(), false);
 
-            $outcome = $this->revocation->revokeAllSessionsAndTokens($user, $httpRequest);
-
             $match->status = PasswordRecoveryRequest::STATUS_REDEEMED;
             $match->redeemed_at = now();
             $match->initiator_token_hash = null;
-            $match->sessions_revoked_at = now();
-            $match->revocation_outcome = $outcome['outcome'];
-            $match->revocation_details = $outcome['details'];
             $match->save();
 
             Log::info('Offline recovery redeemed', [
@@ -267,5 +300,29 @@ class OfflinePasswordRecoveryService
             $request->status = PasswordRecoveryRequest::STATUS_EXPIRED;
             $request->save();
         }
+    }
+
+    protected function isActiveUniquenessViolation(QueryException $e): bool
+    {
+        $sqlState = (string) ($e->errorInfo[0] ?? '');
+        $driverCode = (int) ($e->errorInfo[1] ?? 0);
+        $msg = strtolower($e->getMessage());
+
+        // MySQL/MariaDB duplicate key
+        if ($driverCode === 1062 || $sqlState === '23000') {
+            return str_contains($msg, 'password_recovery_requests_active_unique')
+                || str_contains($msg, 'active_unique')
+                || str_contains($msg, 'duplicate');
+        }
+        // PostgreSQL unique_violation
+        if ($sqlState === '23505') {
+            return true;
+        }
+        // SQLite
+        if (str_contains($msg, 'unique constraint') || str_contains($msg, 'unique index')) {
+            return true;
+        }
+
+        return false;
     }
 }

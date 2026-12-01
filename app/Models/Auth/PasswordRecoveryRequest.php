@@ -54,7 +54,7 @@ class PasswordRecoveryRequest extends Model
         'rejection_reason',
         'initiator_token_hash',
         'redeemed_at',
-        'sessions_revoked_at',
+        'revocation_attempted_at',
         'revocation_outcome',
         'revocation_details',
     ];
@@ -66,7 +66,7 @@ class PasswordRecoveryRequest extends Model
         'second_approved_at' => 'datetime',
         'rejected_at' => 'datetime',
         'redeemed_at' => 'datetime',
-        'sessions_revoked_at' => 'datetime',
+        'revocation_attempted_at' => 'datetime',
         'approval_count' => 'integer',
         'revocation_details' => 'array',
     ];

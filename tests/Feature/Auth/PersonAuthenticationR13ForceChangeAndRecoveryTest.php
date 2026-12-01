@@ -330,9 +330,10 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
             'status' => 'redeemed',
         ]);
         $req->refresh();
-        $this->assertNotNull($req->sessions_revoked_at);
+        $this->assertNotNull($req->revocation_attempted_at);
+        $this->assertNotNull($req->revocation_outcome);
         $this->assertNotNull($req->first_approved_at);
-        $this->assertSame('in_person_id', $req->identity_verification_method);
+        $this->assertSame('in_person_id', $req->first_verification_method);
 
         // Replay without initiating session rejected
         $this->post('/password/offline-recovery/redeem', [

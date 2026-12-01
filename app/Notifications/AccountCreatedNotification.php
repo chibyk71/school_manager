@@ -8,8 +8,9 @@ use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
 /**
- * Narrow credential-delivery notification for newly provisioned accounts.
- * Not a general domain event — plaintext is only used to compose this mail.
+ * Account-created notice. Never includes plaintext credentials.
+ * Activation and first-login password setup use the existing provisional /
+ * force-password-change flows — not email-delivered secrets.
  */
 class AccountCreatedNotification extends Notification
 {
@@ -17,7 +18,6 @@ class AccountCreatedNotification extends Notification
 
     public function __construct(
         public User $user,
-        public ?string $temporaryPassword = null,
     ) {}
 
     public function via(object $notifiable): array
@@ -27,16 +27,11 @@ class AccountCreatedNotification extends Notification
 
     public function toMail(object $notifiable): MailMessage
     {
-        $mail = (new MailMessage)
+        return (new MailMessage)
             ->subject('Your school manager account')
             ->line('An authentication account was created for you.')
-            ->line('Username: '.$this->user->username);
-
-        if (filled($this->temporaryPassword)) {
-            $mail->line('Temporary password: '.$this->temporaryPassword)
-                ->line('You will be required to change this password after signing in.');
-        }
-
-        return $mail->action('Sign in', url('/login'));
+            ->line('Username: '.$this->user->username)
+            ->line('If a first sign-in password change is required, you will be guided after authenticating.')
+            ->action('Sign in', url('/login'));
     }
 }

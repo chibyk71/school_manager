@@ -712,7 +712,9 @@ class ProfileController extends Controller
             ]);
         }
 
-        // Validate incoming data
+        // Validate incoming data. Administrator-supplied passwords are not accepted:
+        // accounts are provisioned without a usable secret; the holder sets a password
+        // through the approved activation / force-change flow. (No plaintext email delivery.)
         $validated = $request->validate([
             'username' => [
                 'nullable',
@@ -721,28 +723,20 @@ class ProfileController extends Controller
                 'unique:users,username',
                 'regex:/^[a-zA-Z0-9._-]+$/',
             ],
-            'password' => [
-                'nullable',
-                'string',
-                'min:8',
-                'confirmed', // requires password_confirmation field
-            ],
         ], [
             'username.regex' => 'Username may only contain letters, numbers, dots, underscores, and hyphens.',
-            'password.min' => 'Password must be at least 8 characters.',
-            'password.confirmed' => 'Password confirmation does not match.',
         ]);
 
         try {
-            // Delegate to reusable service
+            // Delegate to reusable service — provisioned, no password material.
             $account = $service->createForPerson(
                 person: $profile,
                 data: [
                     'username' => $validated['username'] ?? null,
-                    'password' => $validated['password'] ?? null,
+                    // Intentionally omit password: holder sets credential via activation.
                 ],
                 options: [
-                    'lifecycle' => ! empty($validated['password']) ? 'active' : 'provisioned',
+                    'lifecycle' => 'provisioned',
                     'force_password_change' => true,
                     'auto_generate_username' => true,
                     'send_notification' => true,

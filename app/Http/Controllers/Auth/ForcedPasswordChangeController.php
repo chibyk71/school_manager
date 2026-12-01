@@ -81,7 +81,7 @@ class ForcedPasswordChangeController extends Controller
         }
         $at = (int) ($proof['at'] ?? 0);
 
-        return $at > 0 && (time() - $at) <= self::MFA_PROOF_TTL_SECONDS;
+        return $at > 0 && $at <= time() && (time() - $at) <= self::MFA_PROOF_TTL_SECONDS;
     }
 
     public static function clearProofs(Request $request): void
@@ -304,7 +304,8 @@ class ForcedPasswordChangeController extends Controller
             return false;
         }
         $at = (int) ($proof['at'] ?? 0);
-        if ($at <= 0 || (time() - $at) > self::MFA_PROOF_TTL_SECONDS) {
+        // Reject missing, non-positive, and future-dated proofs.
+        if ($at <= 0 || $at > time() || (time() - $at) > self::MFA_PROOF_TTL_SECONDS) {
             return false;
         }
 
@@ -331,7 +332,7 @@ class ForcedPasswordChangeController extends Controller
             return false;
         }
         $at = (int) ($proof['at'] ?? 0);
-        if ($at <= 0 || (time() - $at) > self::EMAIL_OTP_PROOF_TTL_SECONDS) {
+        if ($at <= 0 || $at > time() || (time() - $at) > self::EMAIL_OTP_PROOF_TTL_SECONDS) {
             return false;
         }
 
