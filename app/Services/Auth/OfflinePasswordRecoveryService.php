@@ -198,7 +198,10 @@ class OfflinePasswordRecoveryService
             ]);
         }
 
-        return DB::transaction(function () use ($token, $requestId, $newPassword, $httpRequest) {
+        // Phase 1: validate + lock, attempt revocation, persist audit on any outcome.
+        // Revocation has external side effects that DB rollback cannot undo — audit must
+        // commit even when recovery cannot complete.
+        $prepared = DB::transaction(function () use ($token, $requestId, $httpRequest) {
             $match = PasswordRecoveryRequest::query()
                 ->whereKey($requestId)
                 ->lockForUpdate()
@@ -230,22 +233,46 @@ class OfflinePasswordRecoveryService
                 throw ValidationException::withMessages(['password' => 'Account is not eligible to recover.']);
             }
 
-            // Revoke first; only persist password + redeem when revocation is complete.
+            // External side effects (sessions/tokens/devices) — not rolled back with this txn.
             $outcome = $this->revocation->revokeAllSessionsAndTokens($user, $httpRequest);
+
             $match->revocation_attempted_at = now();
             $match->revocation_outcome = $outcome['outcome'];
             $match->revocation_details = $outcome['details'];
+            $match->save();
 
-            if ($outcome['outcome'] !== SessionRevocationService::OUTCOME_COMPLETE
-                && $outcome['outcome'] !== SessionRevocationService::OUTCOME_UNSUPPORTED
+            return [
+                'match_id' => $match->id,
+                'user_id' => $user->id,
+                'outcome' => $outcome,
+            ];
+        });
+
+        // Fail closed: only OUTCOME_COMPLETE permits password change. Incomplete
+        // unsupported backends (file/cookie/redis sessions) must not redeem.
+        if (! SessionRevocationService::isRecoveryEligible($prepared['outcome'])) {
+            throw ValidationException::withMessages([
+                'password' => 'Password recovery could not complete session revocation. Contact an administrator.',
+            ]);
+        }
+
+        // Phase 2: password update + credential consumption only after successful revocation.
+        return DB::transaction(function () use ($prepared, $newPassword) {
+            $match = PasswordRecoveryRequest::query()
+                ->whereKey($prepared['match_id'])
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            // Concurrent redeem or prior consumption.
+            if ($match->status !== PasswordRecoveryRequest::STATUS_APPROVED
+                || ! $match->initiator_token_hash
             ) {
-                // UNSUPPORTED (e.g. file sessions, no device table) is acceptable when no
-                // effective store exists; PARTIAL/FAILED means a supported operation failed.
-                $match->save();
                 throw ValidationException::withMessages([
-                    'password' => 'Password recovery could not complete session revocation. Contact an administrator.',
+                    'password' => 'Invalid or expired recovery credential.',
                 ]);
             }
+
+            $user = User::query()->whereKey($prepared['user_id'])->lockForUpdate()->firstOrFail();
 
             $user->forceFill([
                 'password' => $newPassword,
@@ -261,7 +288,7 @@ class OfflinePasswordRecoveryService
             Log::info('Offline recovery redeemed', [
                 'request_id' => $match->id,
                 'user_id' => $user->id,
-                'revocation' => $outcome['outcome'],
+                'revocation' => $prepared['outcome']['outcome'] ?? null,
             ]);
 
             return $user->fresh();

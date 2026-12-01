@@ -381,7 +381,9 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $req = PasswordRecoveryRequest::query()->where('user_id', $user->id)->firstOrFail();
 
         $this->actingAs($user);
-        $this->postJson(route('password.offline.approve', $req))->assertStatus(422);
+        $this->postJson(route('password.offline.approve', $req), [
+            'identity_verification_method' => 'in_person_id',
+        ])->assertStatus(422);
     }
 
     public function test_offline_recovery_rejects_cross_school_admin(): void
@@ -440,7 +442,9 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         ]);
         $req = PasswordRecoveryRequest::query()->where('user_id', $holder->id)->firstOrFail();
         $this->actingAs($admin);
-        $this->postJson(route('password.offline.approve', $req))->assertOk();
+        $this->postJson(route('password.offline.approve', $req), [
+            'identity_verification_method' => 'in_person_id',
+        ])->assertOk();
         $this->post('/logout');
 
         // Fresh session without initiator bag — must fail.
