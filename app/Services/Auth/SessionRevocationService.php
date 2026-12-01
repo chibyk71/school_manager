@@ -67,6 +67,7 @@ class SessionRevocationService
         $succeeded = 0;
         $failed = 0;
 
+        // Laravel sessions table
         if (Schema::hasTable('sessions')) {
             $attempted++;
             try {
@@ -86,6 +87,7 @@ class SessionRevocationService
             $details['laravel_sessions'] = 'unsupported_or_absent';
         }
 
+        // Sanctum
         if (Schema::hasTable('personal_access_tokens')) {
             $attempted++;
             try {
@@ -104,6 +106,7 @@ class SessionRevocationService
             $details['sanctum_tokens'] = 'absent';
         }
 
+        // DeviceTracker device_sessions (uuid = DeviceTracker session id from cookie)
         if (Schema::hasTable('device_sessions')) {
             $attempted++;
             try {
@@ -150,7 +153,11 @@ class SessionRevocationService
                 ?? null;
             if (is_string($currentDeviceSessionUuid) && $currentDeviceSessionUuid !== '') {
                 $q->where('uuid', '!=', $currentDeviceSessionUuid);
-            } else {
+            }
+            // If we cannot identify the current DeviceTracker session, do not finish all
+            // rows — that would kill the current device record. Leave them intact and
+            // rely on Laravel session + token revocation for the security boundary.
+            else {
                 return;
             }
         }

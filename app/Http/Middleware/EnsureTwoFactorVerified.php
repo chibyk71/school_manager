@@ -51,7 +51,7 @@ class EnsureTwoFactorVerified
         ])) {
             // Still require MFA proof before force-change edit/update when MFA is on.
             if ($forcePending && $request->routeIs(['password.force.edit', 'password.force.update'])) {
-                if (! $request->session()->get('auth.force_change_mfa_proof_at')) {
+                if (! \App\Http\Controllers\Auth\ForcedPasswordChangeController::sessionHasValidMfaProof($request, $user)) {
                     return redirect()->route('2fa.challenge');
                 }
             }

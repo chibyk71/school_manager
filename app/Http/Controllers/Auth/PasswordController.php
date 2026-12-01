@@ -93,10 +93,7 @@ class PasswordController extends Controller
                 ->log('Password updated successfully');
 
             // Voluntary change: keep current session; revoke other sessions/tokens.
-            app(SessionRevocationService::class)->revokeOtherSessionsAndTokens(
-                $user,
-                $request->session()->getId()
-            );
+            app(SessionRevocationService::class)->revokeOtherSessionsAndTokens($user, $request->session()->getId(), $request);
 
             // Clear rate limiter
             $this->clearAttempts($throttleKey);

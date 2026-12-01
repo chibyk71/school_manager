@@ -119,7 +119,7 @@ class TwoFactorController extends Controller
         if ($request->session()->get('auth.2fa_confirmed_at') && ! $forcePending) {
             return redirect()->intended(route('dashboard', absolute: false));
         }
-        if ($forcePending && $request->session()->get('auth.force_change_mfa_proof_at')) {
+        if ($forcePending && \App\Http\Controllers\Auth\ForcedPasswordChangeController::sessionHasValidMfaProof($request, $user)) {
             return redirect()->route('password.force.edit');
         }
 
@@ -187,7 +187,7 @@ class TwoFactorController extends Controller
         // Purpose-bound proof for mandatory password replacement.
         // Only a successful challenge (this path) may set this marker — never safe-device trust.
         if (method_exists($user, 'requiresPasswordChange') && $user->requiresPasswordChange()) {
-            $request->session()->put('auth.force_change_mfa_proof_at', time());
+            \App\Http\Controllers\Auth\ForcedPasswordChangeController::issueMfaProof($request, $user);
         }
 
         // Remember device only when safe devices are enabled and the client asked.

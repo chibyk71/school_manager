@@ -11,14 +11,12 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * Offline identity-verified recovery request.
  *
- * initiator_token_hash: one-way hash of the holder-only token issued at initiation.
- * Administrators never store or retrieve the plaintext token.
- *
- * PRODUCT DECISION — privileged dual approval:
- * requiresDualApproval() uses Laratrust super-admin / school-scoped admin as a
- * provisional signal. Authorization domain has not defined an authoritative
- * privilege catalogue for recovery. Do not expand roles here; request clarification
- * if dual approval must use a different classification.
+ * PRODUCT DECISION — dual approval:
+ * No authoritative privileged-account classification exists in the current
+ * Authorization model for recovery. Dual approval is therefore DISABLED
+ * (requiresDualApproval always false). Enabling dual approval requires an
+ * explicit product decision naming the privilege source (role, permission, or
+ * capability catalogue). Do not invent one here.
  */
 class PasswordRecoveryRequest extends Model
 {
@@ -46,15 +44,19 @@ class PasswordRecoveryRequest extends Model
         'second_approver_id',
         'first_approved_at',
         'second_approved_at',
+        'first_verification_method',
+        'first_verification_notes',
+        'second_verification_method',
+        'second_verification_notes',
         'approval_count',
-        'identity_verification_method',
-        'identity_verification_notes',
         'rejected_by_id',
         'rejected_at',
         'rejection_reason',
         'initiator_token_hash',
         'redeemed_at',
         'sessions_revoked_at',
+        'revocation_outcome',
+        'revocation_details',
     ];
 
     protected $casts = [
@@ -66,6 +68,7 @@ class PasswordRecoveryRequest extends Model
         'redeemed_at' => 'datetime',
         'sessions_revoked_at' => 'datetime',
         'approval_count' => 'integer',
+        'revocation_details' => 'array',
     ];
 
     protected $hidden = [
@@ -108,25 +111,10 @@ class PasswordRecoveryRequest extends Model
     }
 
     /**
-     * Provisional privileged-account signal for dual approval.
-     * UNRESOLVED PRODUCT DECISION: replace with Authorization catalogue when available.
+     * Dual approval is disabled until product defines privileged accounts.
      */
     public function requiresDualApproval(): bool
     {
-        $user = $this->user;
-        if ($user === null) {
-            return false;
-        }
-
-        if (method_exists($user, 'hasRole')) {
-            if ($user->hasRole('super-admin')) {
-                return true;
-            }
-            if ($this->school && $user->hasRole('admin', $this->school)) {
-                return true;
-            }
-        }
-
         return false;
     }
 }
