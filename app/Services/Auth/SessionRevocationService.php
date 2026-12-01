@@ -13,14 +13,20 @@ use Illuminate\Support\Facades\Schema;
  *
  * Outcome codes:
  * - complete: every required, supportable mechanism succeeded
- * - partial: mix of success and failure among required mechanisms
+ * - partial: mix of success, failure, or required-skip among mechanisms
  * - failed: every attempted required mechanism failed
  * - incomplete_unsupported: a required authentication store cannot be revoked with
- *   the configured backend (e.g. file/cookie session driver). Must not be treated
- *   as successful cleanup for offline recovery.
+ *   the configured backend (e.g. file/cookie session driver), or a required
+ *   DeviceTracker revocation was skipped because the current device UUID was unknown.
+ *
+ * When `device_sessions` exists it is a configured store:
+ * - Voluntary/mandatory password change: finish other device sessions only when the
+ *   current DeviceTracker session UUID is known; otherwise report skip (not complete).
+ * - Offline recovery: finish all device sessions for the user.
  *
  * Laravel sessions are only deleted when session.driver is `database`, using
  * config('session.table') and config('session.connection').
+ * Absent optional stores (no Sanctum table, no device_sessions table) are not failures.
  */
 class SessionRevocationService
 {
@@ -30,7 +36,7 @@ class SessionRevocationService
 
     public const OUTCOME_FAILED = 'failed';
 
-    /** @deprecated Prefer OUTCOME_INCOMPLETE_UNSUPPORTED for recovery fail-closed. */
+    /** @deprecated Prefer OUTCOME_INCOMPLETE_UNSUPPORTED. */
     public const OUTCOME_UNSUPPORTED = 'incomplete_unsupported';
 
     public const OUTCOME_INCOMPLETE_UNSUPPORTED = 'incomplete_unsupported';
@@ -44,8 +50,6 @@ class SessionRevocationService
     }
 
     /**
-     * Offline recovery: revoke every server-side session and device record.
-     *
      * @return array{outcome: string, details: array<string, string>}
      */
     public function revokeAllSessionsAndTokens(User $user, ?Request $request = null): array
@@ -54,8 +58,7 @@ class SessionRevocationService
     }
 
     /**
-     * True when the outcome is acceptable for offline recovery completion.
-     * Unsupported session backends are never acceptable for recovery.
+     * Offline recovery may complete only when every required mechanism fully succeeded.
      */
     public static function isRecoveryEligible(array $outcome): bool
     {
@@ -71,6 +74,7 @@ class SessionRevocationService
         $requiredAttempts = 0;
         $succeeded = 0;
         $failed = 0;
+        $skippedRequired = 0;
         $hasUnsupportedRequired = false;
 
         $driver = (string) config('session.driver', 'file');
@@ -99,13 +103,10 @@ class SessionRevocationService
                     ]);
                 }
             } else {
-                // Driver says database but table missing — required mechanism unavailable.
                 $hasUnsupportedRequired = true;
                 $details['laravel_sessions'] = 'table_absent:'.$sessionTable;
             }
         } else {
-            // Non-enumerable session backends cannot revoke peer sessions.
-            // This is a required capability gap for offline recovery.
             $hasUnsupportedRequired = true;
             $details['laravel_sessions'] = 'unsupported_driver:'.$driver;
         }
@@ -128,18 +129,24 @@ class SessionRevocationService
             $details['sanctum_tokens'] = 'absent';
         }
 
+        // device_sessions table present ⇒ DeviceTracker is a configured store and must
+        // participate in the aggregate outcome (not silently omitted).
         if (Schema::hasTable('device_sessions')) {
             try {
                 $deviceResult = $this->finishDeviceSessions($user, $finishAllDevices, $request);
                 $details['device_sessions'] = $deviceResult;
+
                 if ($deviceResult === 'ok') {
                     $requiredAttempts++;
                     $succeeded++;
                 } elseif ($deviceResult === 'failed') {
                     $requiredAttempts++;
                     $failed++;
+                } elseif ($deviceResult === 'skipped_unknown_current_device') {
+                    // Required DeviceTracker revocation was not performed — cannot be complete.
+                    $requiredAttempts++;
+                    $skippedRequired++;
                 }
-                // skipped_* is not counted as success for preserve-current flows
             } catch (\Throwable $e) {
                 $requiredAttempts++;
                 $details['device_sessions'] = 'failed';
@@ -151,11 +158,19 @@ class SessionRevocationService
         }
 
         if ($hasUnsupportedRequired) {
-            // Peer Laravel sessions cannot be enumerated/revoked with this driver.
-            if ($succeeded > 0 && $failed === 0) {
-                return ['outcome' => self::OUTCOME_INCOMPLETE_UNSUPPORTED, 'details' => $details];
+            if ($failed > 0 || $skippedRequired > 0) {
+                return ['outcome' => self::OUTCOME_PARTIAL, 'details' => $details];
             }
+
+            return ['outcome' => self::OUTCOME_INCOMPLETE_UNSUPPORTED, 'details' => $details];
+        }
+
+        if ($skippedRequired > 0) {
+            // DeviceTracker store exists but current UUID unknown — incomplete, not complete.
             if ($failed > 0) {
+                return ['outcome' => self::OUTCOME_PARTIAL, 'details' => $details];
+            }
+            if ($succeeded > 0) {
                 return ['outcome' => self::OUTCOME_PARTIAL, 'details' => $details];
             }
 
@@ -163,7 +178,6 @@ class SessionRevocationService
         }
 
         if ($requiredAttempts === 0) {
-            // No session table, no sanctum, no device_sessions, but driver was database with missing table already handled.
             return ['outcome' => self::OUTCOME_INCOMPLETE_UNSUPPORTED, 'details' => $details];
         }
         if ($failed === 0 && $succeeded === $requiredAttempts) {
@@ -192,18 +206,26 @@ class SessionRevocationService
             $param = (string) config('devices.transports.session_id.parameter', 'laravel_session_id');
             $current = $request->cookie($param) ?? $request->header($param) ?? null;
             if (! is_string($current) || $current === '') {
+                // Do not finish every row — that would kill the current device session.
+                // Caller must treat this skip as incomplete, not complete.
                 return 'skipped_unknown_current_device';
             }
             $q->where('uuid', '!=', $current);
         }
 
-        $now = now();
-        $q->update([
-            'finished_at' => $now,
-            'status' => 'finished',
-            'last_activity_at' => $now,
-        ]);
+        try {
+            $now = now();
+            $q->update([
+                'finished_at' => $now,
+                'status' => 'finished',
+                'last_activity_at' => $now,
+            ]);
 
-        return 'ok';
+            return 'ok';
+        } catch (\Throwable $e) {
+            Log::warning('DeviceTracker finish update failed', ['exception' => $e::class]);
+
+            return 'failed';
+        }
     }
 }
