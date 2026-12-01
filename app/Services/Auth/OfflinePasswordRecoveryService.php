@@ -39,8 +39,7 @@ class OfflinePasswordRecoveryService
     public function __construct(
         protected SessionRevocationService $revocation,
         protected UserAccountService $accounts,
-    ) {
-    }
+    ) {}
 
     /**
      * @return array{message: string, request_id: ?string, initiator_token_plain: ?string}

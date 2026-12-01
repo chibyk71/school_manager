@@ -76,7 +76,7 @@ return new class extends Migration
                  WHERE status IN ('pending', 'approved')"
             );
         } else {
-            throw new \RuntimeException(
+            throw new RuntimeException(
                 "password_recovery_requests active uniqueness is not defined for driver [{$driver}]. ".
                 'Supported: mysql, mariadb, pgsql, sqlite.'
             );

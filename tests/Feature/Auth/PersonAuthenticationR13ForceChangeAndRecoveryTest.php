@@ -49,13 +49,41 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         if (interface_exists(LocationProvider::class)) {
             $this->app->instance(LocationProvider::class, new class implements LocationProvider
             {
-                public function country(): ?string { return null; }
-                public function region(): ?string { return null; }
-                public function city(): ?string { return null; }
-                public function postal(): ?string { return null; }
-                public function latitude(): ?string { return null; }
-                public function longitude(): ?string { return null; }
-                public function timezone(): ?string { return null; }
+                public function country(): ?string
+                {
+                    return null;
+                }
+
+                public function region(): ?string
+                {
+                    return null;
+                }
+
+                public function city(): ?string
+                {
+                    return null;
+                }
+
+                public function postal(): ?string
+                {
+                    return null;
+                }
+
+                public function latitude(): ?string
+                {
+                    return null;
+                }
+
+                public function longitude(): ?string
+                {
+                    return null;
+                }
+
+                public function timezone(): ?string
+                {
+                    return null;
+                }
+
                 public function locate(string $ip): Location
                 {
                     return Location::fromArray(['ip' => $ip]);
@@ -119,7 +147,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
 
         $response->assertRedirect(route('2fa.challenge'));
         $this->assertAuthenticatedAs($user);
-        $this->assertNull(session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF));
+        $this->assertNull(session(ForcedPasswordChangeController::SESSION_MFA_PROOF));
     }
 
     public function test_force_change_update_rejected_without_mfa_proof_even_with_generic_2fa_marker(): void
@@ -155,7 +183,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->post('/login', ['login' => 'force_ok', 'password' => $password]);
         $totp = $user->fresh()->makeTwoFactorCode();
         $this->post('/2fa/verify', ['code' => $totp])->assertRedirect(route('password.force.edit'));
-        $this->assertNotNull(session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF));
+        $this->assertNotNull(session(ForcedPasswordChangeController::SESSION_MFA_PROOF));
 
         $this->put('/password/force', [
             'password' => 'brand-new-pass-1',
@@ -165,7 +193,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $user->refresh();
         $this->assertFalse($user->requiresPasswordChange());
         $this->assertTrue(Hash::check('brand-new-pass-1', $user->password));
-        $this->assertNull(session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF));
+        $this->assertNull(session(ForcedPasswordChangeController::SESSION_MFA_PROOF));
     }
 
     public function test_safe_device_does_not_bypass_mfa_when_force_password_change_pending(): void
@@ -181,7 +209,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->post('/2fa/verify', ['code' => $totp, 'remember' => true]);
 
         // Simulate a later request: only safe-device trust / no purpose-bound force proof.
-        session()->forget(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF);
+        session()->forget(ForcedPasswordChangeController::SESSION_MFA_PROOF);
         session()->forget('auth.2fa_confirmed_at');
 
         // Challenge must still be reachable and not redirected away (safe device must not skip).
@@ -433,12 +461,12 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->post('/login', ['login' => 'mfa_exp', 'password' => $password]);
         $totp = $user->fresh()->makeTwoFactorCode();
         $this->post('/2fa/verify', ['code' => $totp])->assertRedirect(route('password.force.edit'));
-        $this->assertNotNull(session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF));
+        $this->assertNotNull(session(ForcedPasswordChangeController::SESSION_MFA_PROOF));
 
         // Age the proof beyond TTL
-        $proof = session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF);
-        $proof['at'] = time() - (\App\Http\Controllers\Auth\ForcedPasswordChangeController::MFA_PROOF_TTL_SECONDS + 10);
-        session([\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF => $proof]);
+        $proof = session(ForcedPasswordChangeController::SESSION_MFA_PROOF);
+        $proof['at'] = time() - (ForcedPasswordChangeController::MFA_PROOF_TTL_SECONDS + 10);
+        session([ForcedPasswordChangeController::SESSION_MFA_PROOF => $proof]);
 
         $response = $this->put('/password/force', [
             'password' => 'too-late-pass-1',
@@ -449,5 +477,4 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->assertTrue($user->fresh()->requiresPasswordChange());
         $this->assertTrue(Hash::check($password, $user->fresh()->password));
     }
-
 }

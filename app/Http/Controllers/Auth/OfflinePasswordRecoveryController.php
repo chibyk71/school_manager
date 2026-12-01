@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Auth;
 
 use App\Http\Controllers\Controller;
 use App\Models\Auth\PasswordRecoveryRequest;
+use App\Models\Profile;
 use App\Models\School;
 use App\Models\User;
 use App\Services\Auth\OfflinePasswordRecoveryService;
@@ -24,9 +25,7 @@ use Inertia\Inertia;
  */
 class OfflinePasswordRecoveryController extends Controller
 {
-    public function __construct(protected OfflinePasswordRecoveryService $recovery)
-    {
-    }
+    public function __construct(protected OfflinePasswordRecoveryService $recovery) {}
 
     public function initiate(Request $request): JsonResponse|RedirectResponse
     {
@@ -51,7 +50,7 @@ class OfflinePasswordRecoveryController extends Controller
         $account = null;
         if (str_contains($login, '@')) {
             $normalized = AuthenticationEmail::normalize($login);
-            $profile = \App\Models\Profile::query()
+            $profile = Profile::query()
                 ->whereRaw('LOWER(email) = ?', [$normalized])
                 ->whereNotNull('user_id')
                 ->whereNull('deleted_at')

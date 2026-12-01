@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Auth;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Notifications\ForcePasswordChangeOtpNotification;
 use App\Services\Auth\SessionRevocationService;
 use App\Services\UserManagement\UserAccountService;
 use Ichtrojan\Otp\Otp;
@@ -59,7 +60,6 @@ class ForcedPasswordChangeController extends Controller
             'purpose' => self::PURPOSE,
         ]);
     }
-
 
     /**
      * Session-level MFA proof validity for middleware (account + purpose + TTL).
@@ -201,7 +201,7 @@ class ForcedPasswordChangeController extends Controller
 
         try {
             Notification::route('mail', $email)->notify(
-                new \App\Notifications\ForcePasswordChangeOtpNotification((string) $otp->token)
+                new ForcePasswordChangeOtpNotification((string) $otp->token)
             );
         } catch (\Throwable $e) {
             Log::warning('Force-change email OTP delivery failed: '.$e->getMessage());
@@ -264,8 +264,7 @@ class ForcedPasswordChangeController extends Controller
         if (method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled()) {
             if (! $this->hasValidMfaProof($user, $request)) {
                 throw ValidationException::withMessages([
-                    $request->expectsJson() ? 'verification' : 'password'
-                        => 'Two-factor authentication must be completed before changing your password.',
+                    $request->expectsJson() ? 'verification' : 'password' => 'Two-factor authentication must be completed before changing your password.',
                 ]);
             }
 
@@ -277,14 +276,12 @@ class ForcedPasswordChangeController extends Controller
                 return;
             }
             throw ValidationException::withMessages([
-                $request->expectsJson() ? 'verification' : 'password'
-                    => 'Please verify your email with the one-time code before changing your password.',
+                $request->expectsJson() ? 'verification' : 'password' => 'Please verify your email with the one-time code before changing your password.',
             ]);
         }
 
         throw ValidationException::withMessages([
-            $request->expectsJson() ? 'verification' : 'password'
-                => 'No eligible verification method available. Cannot change password.',
+            $request->expectsJson() ? 'verification' : 'password' => 'No eligible verification method available. Cannot change password.',
         ]);
     }
 

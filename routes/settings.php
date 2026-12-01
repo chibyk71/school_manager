@@ -7,7 +7,6 @@ use App\Http\Controllers\GradeController;
 use App\Http\Controllers\Settings\Academic\AcademicSessionController;
 use App\Http\Controllers\Settings\Academic\AcademicSessionSettingsController;
 use App\Http\Controllers\Settings\Academic\AttendanceRulesController;
-use App\Http\Controllers\Settings\Academic\GradingScalesController;
 use App\Http\Controllers\Settings\Academic\SessionActivationController;
 use App\Http\Controllers\Settings\Academic\SubjectController;
 use App\Http\Controllers\Settings\Academic\TermClosureController;
@@ -16,7 +15,6 @@ use App\Http\Controllers\Settings\Advanced\BackupRestoreController;
 use App\Http\Controllers\Settings\Advanced\IpBanController;
 use App\Http\Controllers\Settings\Advanced\MaintenanceSettingsController;
 use App\Http\Controllers\Settings\Advanced\StorageSettingsController;
-use App\Http\Controllers\Settings\Storage\StorageProviderController;
 use App\Http\Controllers\Settings\Communication\EmailSettingsController;
 use App\Http\Controllers\Settings\Communication\EmailTemplatesController;
 use App\Http\Controllers\Settings\Communication\OtpSettingsController;
@@ -29,7 +27,9 @@ use App\Http\Controllers\Settings\General\ApiKeysController;
 use App\Http\Controllers\Settings\General\ConnectedAppsController;
 use App\Http\Controllers\Settings\General\NotificationsSettingsController;
 use App\Http\Controllers\Settings\General\SecuritySettingsController;
+use App\Http\Controllers\Settings\School\RolesController;
 use App\Http\Controllers\Settings\SchoolSectionController;
+use App\Http\Controllers\Settings\Storage\StorageProviderController;
 use App\Http\Controllers\Settings\System\CustomFieldsController;
 use App\Http\Controllers\Settings\System\GdprSettingsController;
 use App\Http\Controllers\Settings\System\InvoiceSettingsController;
@@ -40,7 +40,6 @@ use App\Http\Controllers\Settings\Website\PrefixesSettingsController;
 use App\Http\Controllers\Settings\Website\SocialAuthSettingsController;
 use App\Http\Controllers\Settings\Website\ThemesSettingsController;
 use App\Http\Controllers\Settings\Website\WebTranslationsController;
-use App\Http\Controllers\Settings\School\RolesController;
 use Illuminate\Support\Facades\Route;
 
 // ===================================================================
@@ -91,7 +90,7 @@ Route::prefix('settings/general')->name('settings.general.')->middleware(['auth'
     Route::get('profile', function (string $school) {
         $school = GetSchoolModel()?->id ?? $school;
 
-        if (!$school) {
+        if (! $school) {
             abort(404);
         }
         redirect()->route('schools.edit', ['school' => $school]);
@@ -285,4 +284,4 @@ Route::prefix('settings/storage-providers')->name('settings.storage-providers.')
 });
 
 // Dynamic Enum Phase 4 administration routes
-require __DIR__ . '/dynamic_enums.php';
+require __DIR__.'/dynamic_enums.php';

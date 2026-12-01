@@ -3,6 +3,7 @@
 namespace Tests\Feature\Auth;
 
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Route;
 use Tests\TestCase;
 
 /**
@@ -30,7 +31,7 @@ class PersonAuthenticationR13RouteAuthTest extends TestCase
         $this->get('/')->assertOk();
         $this->get(route('login'))->assertOk();
         // Public application entry (Phase 2) remains guest-accessible when registered.
-        if (\Illuminate\Support\Facades\Route::has('public.apply.show')) {
+        if (Route::has('public.apply.show')) {
             $this->get(route('public.apply.show'))->assertOk();
         }
     }
