@@ -21,7 +21,8 @@ use Illuminate\Support\Facades\Schema;
  *
  * When `device_sessions` exists it is a configured store:
  * - Voluntary/mandatory password change: finish other device sessions only when the
- *   current DeviceTracker session UUID is known; otherwise report skip (not complete).
+ *   current DeviceTracker session UUID is known and owned by the user; otherwise
+ *   report skip (not complete) without finishing any rows.
  * - Offline recovery: finish all device sessions for the user.
  *
  * Laravel sessions are only deleted when session.driver is `database`, using
@@ -166,7 +167,7 @@ class SessionRevocationService
         }
 
         if ($skippedRequired > 0) {
-            // DeviceTracker store exists but current UUID unknown — incomplete, not complete.
+            // DeviceTracker store exists but current UUID unknown/invalid — incomplete, not complete.
             if ($failed > 0) {
                 return ['outcome' => self::OUTCOME_PARTIAL, 'details' => $details];
             }
@@ -191,6 +192,9 @@ class SessionRevocationService
     }
 
     /**
+     * Resolve current DeviceTracker session UUID from configured transport only
+     * (cookie, then header for the parameter in devices.transports.session_id).
+     *
      * @return string ok|skipped_unknown_current_device|failed
      */
     protected function finishDeviceSessions(User $user, bool $finishAll, ?Request $request): string
@@ -200,16 +204,24 @@ class SessionRevocationService
             ->whereNull('finished_at');
 
         if (! $finishAll) {
-            if ($request === null) {
+            $current = $this->resolveCurrentDeviceSessionUuid($request);
+            if ($current === null) {
+                // Missing or empty transport value — do not finish any rows.
                 return 'skipped_unknown_current_device';
             }
-            $param = (string) config('devices.transports.session_id.parameter', 'laravel_session_id');
-            $current = $request->cookie($param) ?? $request->header($param) ?? null;
-            if (! is_string($current) || $current === '') {
-                // Do not finish every row — that would kill the current device session.
-                // Caller must treat this skip as incomplete, not complete.
+
+            // Only exclude a UUID that identifies an *active* device session for this user.
+            // Stale, invalid, or foreign-user UUIDs must not finish every row (including current).
+            $ownsActive = DB::table('device_sessions')
+                ->where('user_id', $user->id)
+                ->where('uuid', $current)
+                ->whereNull('finished_at')
+                ->exists();
+
+            if (! $ownsActive) {
                 return 'skipped_unknown_current_device';
             }
+
             $q->where('uuid', '!=', $current);
         }
 
@@ -223,9 +235,29 @@ class SessionRevocationService
 
             return 'ok';
         } catch (\Throwable $e) {
+            // Log exception class only — no query bindings or secrets.
             Log::warning('DeviceTracker finish update failed', ['exception' => $e::class]);
 
             return 'failed';
         }
+    }
+
+    /**
+     * Read the DeviceTracker session id from the configured transport parameter only.
+     */
+    protected function resolveCurrentDeviceSessionUuid(?Request $request): ?string
+    {
+        if ($request === null) {
+            return null;
+        }
+
+        $param = (string) config('devices.transports.session_id.parameter', 'laravel_session_id');
+        $current = $request->cookie($param) ?? $request->header($param) ?? null;
+
+        if (! is_string($current) || $current === '') {
+            return null;
+        }
+
+        return $current;
     }
 }
