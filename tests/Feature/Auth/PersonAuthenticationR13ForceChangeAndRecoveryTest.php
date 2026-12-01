@@ -119,7 +119,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
 
         $response->assertRedirect(route('2fa.challenge'));
         $this->assertAuthenticatedAs($user);
-        $this->assertNull(session('auth.force_change_mfa_proof_at'));
+        $this->assertNull(session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF));
     }
 
     public function test_force_change_update_rejected_without_mfa_proof_even_with_generic_2fa_marker(): void
@@ -138,7 +138,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
             'password_confirmation' => 'new-password-99',
         ]);
 
-        // Middleware blocks force-change routes until force_change_mfa_proof_at is set.
+        // Middleware blocks force-change routes until purpose-bound MFA proof is set.
         $response->assertRedirect(route('2fa.challenge'));
         $user->refresh();
         $this->assertTrue($user->requiresPasswordChange());
@@ -155,7 +155,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->post('/login', ['login' => 'force_ok', 'password' => $password]);
         $totp = $user->fresh()->makeTwoFactorCode();
         $this->post('/2fa/verify', ['code' => $totp])->assertRedirect(route('password.force.edit'));
-        $this->assertNotNull(session('auth.force_change_mfa_proof_at'));
+        $this->assertNotNull(session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF));
 
         $this->put('/password/force', [
             'password' => 'brand-new-pass-1',
@@ -165,7 +165,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $user->refresh();
         $this->assertFalse($user->requiresPasswordChange());
         $this->assertTrue(Hash::check('brand-new-pass-1', $user->password));
-        $this->assertNull(session('auth.force_change_mfa_proof_at'));
+        $this->assertNull(session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF));
     }
 
     public function test_safe_device_does_not_bypass_mfa_when_force_password_change_pending(): void
@@ -181,7 +181,7 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->post('/2fa/verify', ['code' => $totp, 'remember' => true]);
 
         // Simulate a later request: only safe-device trust / no purpose-bound force proof.
-        session()->forget('auth.force_change_mfa_proof_at');
+        session()->forget(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF);
         session()->forget('auth.2fa_confirmed_at');
 
         // Challenge must still be reachable and not redirected away (safe device must not skip).
@@ -334,9 +334,8 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->assertNotNull($req->first_approved_at);
         $this->assertSame('in_person_id', $req->identity_verification_method);
 
-        // Replay rejected
+        // Replay without initiating session rejected
         $this->post('/password/offline-recovery/redeem', [
-            'capability' => $token,
             'password' => 'another-pass-99',
             'password_confirmation' => 'another-pass-99',
         ])->assertSessionHasErrors();
@@ -396,4 +395,58 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->assertNotSame('', (string) session()->getId());
         unset($before);
     }
+
+    public function test_offline_recovery_redeems_without_initiator_session_is_rejected(): void
+    {
+        $school = School::factory()->create();
+        $holder = $this->makeActiveUser('no_sess', 'old-password-1', 'no-sess@example.com');
+        $holder->schools()->attach($school->id);
+        $admin = $this->makeActiveUser('admin_nos', email: 'admin-nos@example.com');
+        $admin->schools()->attach($school->id);
+        $this->grantAdminRole($admin, $school);
+
+        $this->from('/login')->post('/password/offline-recovery', [
+            'login' => 'no_sess',
+            'school_id' => $school->id,
+        ]);
+        $req = PasswordRecoveryRequest::query()->where('user_id', $holder->id)->firstOrFail();
+        $this->actingAs($admin);
+        $this->postJson(route('password.offline.approve', $req))->assertOk();
+        $this->post('/logout');
+
+        // Fresh session without initiator bag — must fail.
+        $this->post('/password/offline-recovery/redeem', [
+            'password' => 'new-pass-no-sess!',
+            'password_confirmation' => 'new-pass-no-sess!',
+        ])->assertSessionHasErrors();
+        $this->assertTrue(Hash::check('old-password-1', $holder->fresh()->password));
+    }
+
+    public function test_mfa_proof_expires_and_rejects_force_change(): void
+    {
+        $password = 'password123';
+        $user = $this->makeActiveUser('mfa_exp', $password);
+        $user = $this->enableMfa($user);
+        $this->accounts->setForcePasswordChange($user, true);
+
+        $this->post('/login', ['login' => 'mfa_exp', 'password' => $password]);
+        $totp = $user->fresh()->makeTwoFactorCode();
+        $this->post('/2fa/verify', ['code' => $totp])->assertRedirect(route('password.force.edit'));
+        $this->assertNotNull(session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF));
+
+        // Age the proof beyond TTL
+        $proof = session(\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF);
+        $proof['at'] = time() - (\App\Http\Controllers\Auth\ForcedPasswordChangeController::MFA_PROOF_TTL_SECONDS + 10);
+        session([\App\Http\Controllers\Auth\ForcedPasswordChangeController::SESSION_MFA_PROOF => $proof]);
+
+        $response = $this->put('/password/force', [
+            'password' => 'too-late-pass-1',
+            'password_confirmation' => 'too-late-pass-1',
+        ]);
+        // Expired structured proof fails middleware TTL check → redirect to MFA challenge.
+        $response->assertRedirect(route('2fa.challenge'));
+        $this->assertTrue($user->fresh()->requiresPasswordChange());
+        $this->assertTrue(Hash::check($password, $user->fresh()->password));
+    }
+
 }

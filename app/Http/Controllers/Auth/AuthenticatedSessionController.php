@@ -63,7 +63,7 @@ class AuthenticatedSessionController extends Controller
             $request->session()->regenerate();
             // New session must re-confirm MFA
             $request->session()->forget('auth.2fa_confirmed_at');
-            $request->session()->forget('auth.force_change_mfa_proof_at');
+            \App\Http\Controllers\Auth\ForcedPasswordChangeController::clearProofs($request);
             $request->session()->forget('auth.force_change_email_otp_at');
 
             $user = Auth::user();

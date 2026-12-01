@@ -21,35 +21,76 @@ use Inertia\Response as InertiaResponse;
 /**
  * Restricted first-login / forced password-change flow.
  *
- * Security:
- * - MFA-enabled accounts must complete a real MFA challenge first. Proof for
- *   replacement is auth.force_change_mfa_proof_at (never set by safe-device trust).
- * - Non-MFA accounts use a dedicated force-change email OTP under a distinct
- *   identifier namespace (force-change:{userId}:{email}). Ordinary email verification
- *   and password-reset OTPs cannot satisfy this namespace (and vice versa).
- * - Verified Person primary email is enough; auth_email_enabled is not required.
- * - Email OTP proof is account-bound, email-bound, and time-bound (TTL).
- * - After replacement: current session may continue; other sessions/tokens revoked.
+ * MFA proof (SESSION_MFA_PROOF) is a structured, purpose-bound payload:
+ * - at: issued timestamp
+ * - user_id: account binding
+ * - purpose: always "force_password_change"
+ * - TTL: MFA_PROOF_TTL_SECONDS
+ * Only TwoFactorController::verify may issue it while requiresPasswordChange() is true.
+ * Safe-device trust and generic auth.2fa_confirmed_at never satisfy this proof.
  */
 class ForcedPasswordChangeController extends Controller
 {
-    public const SESSION_MFA_PROOF = 'auth.force_change_mfa_proof_at';
+    public const SESSION_MFA_PROOF = 'auth.force_change_mfa_proof';
 
-    /** Session key for purpose-bound email-OTP proof payload (array: at, user_id, email). */
     public const SESSION_EMAIL_OTP_PROOF = 'auth.force_change_email_otp_proof';
 
-    /** Proof lifetime in seconds. */
+    public const MFA_PROOF_TTL_SECONDS = 900;
+
     public const EMAIL_OTP_PROOF_TTL_SECONDS = 900;
+
+    public const PURPOSE = 'force_password_change';
 
     private const EMAIL_OTP_THROTTLE_PREFIX = 'force-pw-email-otp:';
 
-    /**
-     * Distinct OTP identifier so force-change codes cannot satisfy ordinary
-     * email verification or password-reset checks (and vice versa).
-     */
     public static function forceChangeOtpIdentifier(User $user, string $email): string
     {
         return 'force-change:'.$user->id.':'.strtolower(trim($email));
+    }
+
+    /**
+     * Issue purpose-bound MFA proof after a successful TOTP/recovery challenge.
+     */
+    public static function issueMfaProof(Request $request, User $user): void
+    {
+        $request->session()->put(self::SESSION_MFA_PROOF, [
+            'at' => time(),
+            'user_id' => (string) $user->id,
+            'purpose' => self::PURPOSE,
+        ]);
+    }
+
+
+    /**
+     * Session-level MFA proof validity for middleware (account + purpose + TTL).
+     */
+    public static function sessionHasValidMfaProof(Request $request, User $user): bool
+    {
+        $proof = $request->session()->get(self::SESSION_MFA_PROOF);
+        if (! is_array($proof)) {
+            return false;
+        }
+        if ((string) ($proof['user_id'] ?? '') !== (string) $user->id) {
+            return false;
+        }
+        if (($proof['purpose'] ?? '') !== self::PURPOSE) {
+            return false;
+        }
+        if (! $user->requiresPasswordChange()) {
+            return false;
+        }
+        $at = (int) ($proof['at'] ?? 0);
+
+        return $at > 0 && (time() - $at) <= self::MFA_PROOF_TTL_SECONDS;
+    }
+
+    public static function clearProofs(Request $request): void
+    {
+        $request->session()->forget(self::SESSION_MFA_PROOF);
+        $request->session()->forget(self::SESSION_EMAIL_OTP_PROOF);
+        // Legacy scalar key from earlier R13 iterations
+        $request->session()->forget('auth.force_change_mfa_proof_at');
+        $request->session()->forget('auth.force_change_email_otp_at');
     }
 
     public function edit(Request $request): InertiaResponse|JsonResponse|RedirectResponse
@@ -60,8 +101,13 @@ class ForcedPasswordChangeController extends Controller
         }
 
         if (! $user->requiresPasswordChange()) {
+            self::clearProofs($request);
+
             return redirect()->intended(route('dashboard', absolute: false));
         }
+
+        $hasMfa = $this->hasValidMfaProof($user, $request);
+        $hasEmail = $this->hasValidEmailOtpProof($user, $request);
 
         if ($request->expectsJson()) {
             return response()->json([
@@ -69,8 +115,8 @@ class ForcedPasswordChangeController extends Controller
                 'username' => $user->username,
                 'mfa_required' => method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled(),
                 'email_otp_required' => $this->needsEmailOtpProof($user),
-                'has_mfa_proof' => $request->session()->has(self::SESSION_MFA_PROOF),
-                'has_email_otp_proof' => $this->hasValidEmailOtpProof($user, $request),
+                'has_mfa_proof' => $hasMfa,
+                'has_email_otp_proof' => $hasEmail,
             ]);
         }
 
@@ -78,8 +124,8 @@ class ForcedPasswordChangeController extends Controller
             'username' => $user->username,
             'mfaRequired' => method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled(),
             'emailOtpRequired' => $this->needsEmailOtpProof($user),
-            'hasMfaProof' => $request->session()->has(self::SESSION_MFA_PROOF),
-            'hasEmailOtpProof' => $this->hasValidEmailOtpProof($user, $request),
+            'hasMfaProof' => $hasMfa,
+            'hasEmailOtpProof' => $hasEmail,
         ]);
     }
 
@@ -91,6 +137,8 @@ class ForcedPasswordChangeController extends Controller
         }
 
         if (! $user->requiresPasswordChange()) {
+            self::clearProofs($request);
+
             return $request->expectsJson()
                 ? response()->json(['message' => 'No password change required.'])
                 : redirect()->intended(route('dashboard', absolute: false));
@@ -108,13 +156,10 @@ class ForcedPasswordChangeController extends Controller
         ])->save();
 
         $accounts->setForcePasswordChange($user->fresh(), false);
+        self::clearProofs($request);
 
-        $request->session()->forget(self::SESSION_MFA_PROOF);
-        $request->session()->forget(self::SESSION_EMAIL_OTP_PROOF);
-
-        // Preserve restricted current session; revoke other sessions/tokens where supported.
         $request->session()->regenerate();
-        $revocation->revokeOtherSessionsAndTokens($user, $request->session()->getId());
+        $revocation->revokeOtherSessionsAndTokens($user, $request->session()->getId(), $request);
 
         if ($request->expectsJson()) {
             return response()->json(['message' => 'Password updated.']);
@@ -123,26 +168,19 @@ class ForcedPasswordChangeController extends Controller
         return redirect()->intended(route('dashboard', absolute: false));
     }
 
-    /**
-     * Send a purpose-bound OTP to the Person primary email for forced password change.
-     * Does not enable auth_email_enabled. Does not mark ordinary email verification.
-     */
     public function sendEmailOtp(Request $request): RedirectResponse|JsonResponse
     {
         $user = $request->user();
         if ($user === null || ! $user->requiresPasswordChange()) {
             throw ValidationException::withMessages(['otp' => 'Forced password change is not required.']);
         }
-
         if (method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled()) {
             throw ValidationException::withMessages(['otp' => 'Use MFA challenge for this account.']);
         }
-
         $email = $user->profile?->email;
         if (! filled($email)) {
             throw ValidationException::withMessages(['otp' => 'No primary email on the linked person.']);
         }
-
         if ($user->auth_email_verified_at === null) {
             throw ValidationException::withMessages([
                 'otp' => 'Primary email must be verified before it can be used for this operation.',
@@ -156,10 +194,8 @@ class ForcedPasswordChangeController extends Controller
                 'otp' => "Too many OTP requests. Try again in {$seconds} seconds.",
             ]);
         }
-
         RateLimiter::hit($throttleKey, 60 * 15);
 
-        // Purpose-bound identifier; generating again invalidates prior unused codes.
         $identifier = self::forceChangeOtpIdentifier($user, $email);
         $otp = app(Otp::class)->generate($identifier, 'numeric', 6, 10);
 
@@ -178,20 +214,15 @@ class ForcedPasswordChangeController extends Controller
         return back()->with('status', 'If eligible, a verification code has been sent.');
     }
 
-    /**
-     * Validate force-change email OTP and set purpose-bound, time-bound session proof.
-     */
     public function verifyEmailOtp(Request $request): RedirectResponse|JsonResponse
     {
         $user = $request->user();
         if ($user === null || ! $user->requiresPasswordChange()) {
             throw ValidationException::withMessages(['otp' => 'Forced password change is not required.']);
         }
-
         if (method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled()) {
             throw ValidationException::withMessages(['otp' => 'Use MFA challenge for this account.']);
         }
-
         $email = $user->profile?->email;
         if (! filled($email) || $user->auth_email_verified_at === null) {
             throw ValidationException::withMessages(['otp' => 'Primary email is not eligible for this operation.']);
@@ -205,24 +236,20 @@ class ForcedPasswordChangeController extends Controller
             ]);
         }
 
-        $validated = $request->validate([
-            'otp' => ['required', 'string', 'size:6'],
-        ]);
-
+        $validated = $request->validate(['otp' => ['required', 'string', 'size:6']]);
         $identifier = self::forceChangeOtpIdentifier($user, $email);
         $check = app(Otp::class)->validate($identifier, $validated['otp']);
-
         if (! ($check->status ?? false)) {
             RateLimiter::hit($throttleKey, 60 * 15);
             throw ValidationException::withMessages(['otp' => 'Invalid or expired verification code.']);
         }
-
         RateLimiter::clear($throttleKey);
 
         $request->session()->put(self::SESSION_EMAIL_OTP_PROOF, [
             'at' => time(),
             'user_id' => (string) $user->id,
             'email' => strtolower(trim($email)),
+            'purpose' => self::PURPOSE,
         ]);
 
         if ($request->expectsJson()) {
@@ -232,44 +259,58 @@ class ForcedPasswordChangeController extends Controller
         return back()->with('status', 'Email verified for password change.');
     }
 
-    /**
-     * @throws ValidationException
-     */
     protected function ensureVerificationBeforePasswordChange(User $user, Request $request): void
     {
-        // Case 1: MFA enabled — purpose-bound force-change MFA proof only.
         if (method_exists($user, 'hasTwoFactorEnabled') && $user->hasTwoFactorEnabled()) {
-            if (! $request->session()->has(self::SESSION_MFA_PROOF)) {
-                $msg = 'Two-factor authentication must be completed before changing your password.';
+            if (! $this->hasValidMfaProof($user, $request)) {
                 throw ValidationException::withMessages([
-                    $request->expectsJson() ? 'verification' : 'password' => $msg,
+                    $request->expectsJson() ? 'verification' : 'password'
+                        => 'Two-factor authentication must be completed before changing your password.',
                 ]);
             }
 
             return;
         }
 
-        // Case 2: No MFA — verified Person primary email + purpose-bound OTP proof.
-        // auth_email_enabled is intentionally not required.
         if ($user->auth_email_verified_at !== null && filled($user->profile?->email)) {
             if ($this->hasValidEmailOtpProof($user, $request)) {
                 return;
             }
-            $msg = 'Please verify your email with the one-time code before changing your password.';
             throw ValidationException::withMessages([
-                $request->expectsJson() ? 'verification' : 'password' => $msg,
+                $request->expectsJson() ? 'verification' : 'password'
+                    => 'Please verify your email with the one-time code before changing your password.',
             ]);
         }
 
-        $msg = 'No eligible verification method available. Cannot change password.';
         throw ValidationException::withMessages([
-            $request->expectsJson() ? 'verification' : 'password' => $msg,
+            $request->expectsJson() ? 'verification' : 'password'
+                => 'No eligible verification method available. Cannot change password.',
         ]);
     }
 
-    /**
-     * Proof must be present, unexpired, and bound to the authenticated account + email.
-     */
+    protected function hasValidMfaProof(User $user, Request $request): bool
+    {
+        $proof = $request->session()->get(self::SESSION_MFA_PROOF);
+        if (! is_array($proof)) {
+            return false;
+        }
+        if ((string) ($proof['user_id'] ?? '') !== (string) $user->id) {
+            return false;
+        }
+        if (($proof['purpose'] ?? '') !== self::PURPOSE) {
+            return false;
+        }
+        if (! $user->requiresPasswordChange()) {
+            return false;
+        }
+        $at = (int) ($proof['at'] ?? 0);
+        if ($at <= 0 || (time() - $at) > self::MFA_PROOF_TTL_SECONDS) {
+            return false;
+        }
+
+        return true;
+    }
+
     protected function hasValidEmailOtpProof(User $user, Request $request): bool
     {
         $proof = $request->session()->get(self::SESSION_EMAIL_OTP_PROOF);
@@ -279,8 +320,14 @@ class ForcedPasswordChangeController extends Controller
         if ((string) ($proof['user_id'] ?? '') !== (string) $user->id) {
             return false;
         }
+        if (($proof['purpose'] ?? '') !== self::PURPOSE) {
+            return false;
+        }
         $email = strtolower(trim((string) ($user->profile?->email ?? '')));
         if ($email === '' || strtolower(trim((string) ($proof['email'] ?? ''))) !== $email) {
+            return false;
+        }
+        if (! $user->requiresPasswordChange()) {
             return false;
         }
         $at = (int) ($proof['at'] ?? 0);

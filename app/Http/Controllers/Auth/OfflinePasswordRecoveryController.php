@@ -188,23 +188,19 @@ class OfflinePasswordRecoveryController extends Controller
     public function redeem(Request $request): JsonResponse|RedirectResponse
     {
         $validated = $request->validate([
-            'capability' => ['nullable', 'string'],
             'password' => ['required', 'confirmed', Password::defaults()],
         ]);
 
-        // Prefer session-bound initiator token; allow explicit capability only as
-        // the same initiator token value (never issued to administrators).
+        // Redemption is bound to the initiating browser session only.
+        // A manually posted capability is intentionally not accepted.
         $sessionBag = $request->session()->get(OfflinePasswordRecoveryService::INITIATOR_SESSION_KEY);
-        $token = $validated['capability']
-            ?? (is_array($sessionBag) ? ($sessionBag['token'] ?? null) : null);
-
-        if (! is_string($token) || $token === '') {
+        if (! is_array($sessionBag)) {
             throw ValidationException::withMessages([
-                'capability' => 'Recovery credential is missing. Initiate recovery from this browser first.',
+                'password' => 'Recovery must be completed from the original initiating browser session.',
             ]);
         }
 
-        $this->recovery->redeem($token, $validated['password']);
+        $this->recovery->redeemFromInitiatorSession($sessionBag, $validated['password'], $request);
 
         $request->session()->forget(OfflinePasswordRecoveryService::INITIATOR_SESSION_KEY);
 
