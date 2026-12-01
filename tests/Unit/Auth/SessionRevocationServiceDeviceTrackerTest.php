@@ -7,10 +7,12 @@ use App\Models\Profile;
 use App\Models\User;
 use App\Services\Auth\SessionRevocationService;
 use App\Services\UserManagement\UserAccountService;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Request;
+use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
@@ -185,19 +187,24 @@ class SessionRevocationServiceDeviceTrackerTest extends TestCase
 
         $this->insertDeviceSession($this->user, 'fail-row', 'dev-fail');
 
-        Log::fake();
-
-        $failing = new class extends SessionRevocationService
-        {
-            protected function finishDeviceSessions(User $user, bool $finishAll, ?Request $request): string
-            {
-                Log::warning('DeviceTracker finish update failed', ['exception' => 'RuntimeException']);
-
-                return 'failed';
+        // Capture warning logs without Log::fake() (unsupported when Log resolves to Monolog\Logger).
+        $warnings = [];
+        Event::listen(MessageLogged::class, function (MessageLogged $event) use (&$warnings): void {
+            if ($event->level === 'warning') {
+                $warnings[] = [
+                    'message' => (string) $event->message,
+                    'context' => $event->context,
+                ];
             }
-        };
+        });
 
-        $outcome = $failing->revokeOtherSessionsAndTokens(
+        // Force a genuine query failure on the production update path (status column is written).
+        // Ownership exists-check still succeeds; only the UPDATE throws.
+        Schema::table('device_sessions', function (Blueprint $table): void {
+            $table->dropColumn('status');
+        });
+
+        $outcome = $this->service->revokeOtherSessionsAndTokens(
             $this->user,
             'laravel-sid',
             $this->requestWithDeviceSession('fail-row')
@@ -206,8 +213,32 @@ class SessionRevocationServiceDeviceTrackerTest extends TestCase
         $this->assertSame('failed', $outcome['details']['device_sessions']);
         $this->assertNotSame(SessionRevocationService::OUTCOME_COMPLETE, $outcome['outcome']);
         $this->assertFalse(SessionRevocationService::isRecoveryEligible($outcome));
-        $this->assertNull(DB::table('device_sessions')->where('uuid', 'fail-row')->value('finished_at'));
-        Log::assertLogged(fn ($log) => $log->level === 'warning'
-            && str_contains((string) $log->message, 'DeviceTracker finish update failed'));
+
+        // Row must remain unfinished (update never applied).
+        $this->assertNull(
+            DB::table('device_sessions')->where('uuid', 'fail-row')->value('finished_at')
+        );
+
+        $deviceTrackerLogs = array_values(array_filter(
+            $warnings,
+            static fn (array $w): bool => str_contains($w['message'], 'DeviceTracker finish update failed')
+        ));
+        $this->assertNotEmpty($deviceTrackerLogs, 'Expected DeviceTracker finish update failure warning');
+
+        foreach ($deviceTrackerLogs as $entry) {
+            $context = $entry['context'];
+            $this->assertArrayHasKey('exception', $context);
+            $this->assertIsString($context['exception']);
+
+            // Only exception class — no credentials, UUIDs, session IDs, or query bindings.
+            $this->assertSame(['exception'], array_keys($context));
+            $serialized = strtolower($entry['message'].' '.json_encode($context));
+            $this->assertStringNotContainsString('fail-row', $serialized);
+            $this->assertStringNotContainsString('dev-fail', $serialized);
+            $this->assertStringNotContainsString('laravel-sid', $serialized);
+            $this->assertStringNotContainsString('password', $serialized);
+            $this->assertStringNotContainsString('binding', $serialized);
+            $this->assertStringNotContainsString('sql', $serialized);
+        }
     }
 }
