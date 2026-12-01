@@ -7,10 +7,18 @@ use Illuminate\Support\Facades\Schema;
 
 /**
  * Offline identity-verified password recovery requests.
- * Partial unique index enforces one active (pending|approved) request per user+school.
- * SQLite: unique index on expression is limited; use unique index on (user_id, school_id, status)
- * is insufficient — we create a filtered unique index where the driver supports it,
- * otherwise rely on transactional lock + collision handling.
+ *
+ * Active uniqueness invariant:
+ *   At most one pending|approved request per (user_id, school_id).
+ *   Historical rejected/redeemed/expired rows may coexist.
+ *
+ * MySQL / MariaDB:
+ *   Virtual generated column `active_marker` = 1 when status is pending or approved,
+ *   NULL otherwise. Unique index on (user_id, school_id, active_marker).
+ *   Multiple NULLs are allowed in a unique index on MySQL, so inactive rows do not collide.
+ *
+ * SQLite / PostgreSQL:
+ *   Partial unique index WHERE status IN ('pending','approved').
  */
 return new class extends Migration
 {
@@ -37,7 +45,8 @@ return new class extends Migration
             $table->text('rejection_reason')->nullable();
             $table->string('initiator_token_hash', 255)->nullable();
             $table->timestamp('redeemed_at')->nullable();
-            $table->timestamp('sessions_revoked_at')->nullable();
+            // Attempt timestamp only — success is indicated by revocation_outcome = complete.
+            $table->timestamp('revocation_attempted_at')->nullable();
             $table->string('revocation_outcome', 32)->nullable();
             $table->json('revocation_details')->nullable();
             $table->timestamps();
@@ -48,20 +57,22 @@ return new class extends Migration
         });
 
         $driver = Schema::getConnection()->getDriverName();
-        if (in_array($driver, ['pgsql', 'mysql', 'mariadb'], true)) {
-            // One active recovery per account+school (pending or approved).
+
+        if (in_array($driver, ['mysql', 'mariadb'], true)) {
             DB::statement(
-                'CREATE UNIQUE INDEX password_recovery_requests_active_unique
-                 ON password_recovery_requests (user_id, school_id)
-                 WHERE status IN (\'pending\', \'approved\')'
+                "ALTER TABLE password_recovery_requests\n                 ADD COLUMN active_marker TINYINT\n                 GENERATED ALWAYS AS (CASE WHEN status IN ('pending','approved') THEN 1 ELSE NULL END) VIRTUAL"
             );
-        }
-        // SQLite: partial unique indexes supported since 3.8+ with WHERE clause.
-        if ($driver === 'sqlite') {
             DB::statement(
-                'CREATE UNIQUE INDEX password_recovery_requests_active_unique
-                 ON password_recovery_requests (user_id, school_id)
-                 WHERE status IN (\'pending\', \'approved\')'
+                'CREATE UNIQUE INDEX password_recovery_requests_active_unique\n                 ON password_recovery_requests (user_id, school_id, active_marker)'
+            );
+        } elseif (in_array($driver, ['pgsql', 'sqlite'], true)) {
+            DB::statement(
+                "CREATE UNIQUE INDEX password_recovery_requests_active_unique\n                 ON password_recovery_requests (user_id, school_id)\n                 WHERE status IN ('pending', 'approved')"
+            );
+        } else {
+            throw new \RuntimeException(
+                "password_recovery_requests active uniqueness is not defined for driver [{$driver}]. ".
+                'Supported: mysql, mariadb, pgsql, sqlite.'
             );
         }
     }
