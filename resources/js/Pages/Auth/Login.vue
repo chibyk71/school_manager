@@ -2,15 +2,17 @@
 import TextInput from '@/Components/forms/textInput.vue';
 import GuestLayout from '@/Layouts/GuestLayout.vue';
 import { Head, Link, useForm } from '@inertiajs/vue3';
-import { Button, Card, Checkbox, IconField, Image, InputIcon, InputText, Message, Password, Toast } from 'primevue';
-import { ref, watch } from 'vue';
+import { Button, Card, Checkbox, IconField, Image, InputIcon, InputText, Message, Password, Select, Toast } from 'primevue';
+import { ref } from 'vue';
 import { useToast } from 'primevue/usetoast';
 
-defineProps<{
+const props = defineProps<{
     canResetPassword?: boolean;
     canRegister?: boolean;
     status?: string;
     school_id?: number | null;
+    /** Schools for offline recovery identification (name shown; id submitted). */
+    schools?: Array<{ id: string; name: string }>;
 }>();
 
 const toast = useToast();
@@ -25,7 +27,7 @@ const form = useForm({
 const showOfflineRecovery = ref(false);
 const offlineForm = useForm({
     login: '',
-    school_id: '',
+    school_id: null as string | null,
 });
 
 const submit = () => {
@@ -133,7 +135,17 @@ const submitOfflineRecovery = () => {
                                 Request identity-verified recovery for your school. You must complete redemption from this browser after approval.
                             </p>
                             <InputText v-model="offlineForm.login" placeholder="Username or email" fluid class="mb-2" />
-                            <InputText v-model="offlineForm.school_id" placeholder="School ID" fluid class="mb-2" />
+                            <Select
+                                v-model="offlineForm.school_id"
+                                :options="props.schools ?? []"
+                                optionLabel="name"
+                                optionValue="id"
+                                placeholder="Select your school"
+                                filter
+                                showClear
+                                fluid
+                                class="mb-2 w-full"
+                            />
                             <Message v-if="offlineForm.errors.login" severity="error">{{ offlineForm.errors.login }}</Message>
                             <Message v-if="offlineForm.errors.school_id" severity="error">{{ offlineForm.errors.school_id }}</Message>
                             <Button type="button" label="Request recovery" size="small" :loading="offlineForm.processing" fluid @click="submitOfflineRecovery" />
