@@ -5,13 +5,19 @@ namespace App\Http\Controllers\UserManagement;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\ProfileUpdateRequest;
 use App\Models\Profile;
+use App\Services\UserManagement\PersonService;
 use App\Services\UserManagement\UserAccountService;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Inertia\Inertia;
+use Inertia\Response;
 use Spatie\MediaLibrary\MediaCollections\Exceptions\FileDoesNotExist;
 use Spatie\MediaLibrary\MediaCollections\Exceptions\FileIsTooBig;
 
@@ -51,7 +57,6 @@ use Spatie\MediaLibrary\MediaCollections\Exceptions\FileIsTooBig;
  * - Used by: self-profile editing, admin user management, duplicate resolution
  * - No role-specific logic: shows linked roles but doesn't edit them
  */
-
 class ProfileController extends Controller
 {
     /**
@@ -87,8 +92,7 @@ class ProfileController extends Controller
      * - Sensitive fields (password, tokens) hidden via model $hidden or trait
      * - No mass assignment risk (query builder only)
      *
-     * @param  \Illuminate\Http\Request  $request
-     * @return \Inertia\Response|\Illuminate\Http\JsonResponse
+     * @return Response|JsonResponse
      */
     public function index(Request $request)
     {
@@ -99,12 +103,12 @@ class ProfileController extends Controller
             // 2. Build base query with eager loading of key relations
             $query = Profile::query()
                 ->with([
-                    'user' => fn($q) => $q->select('id', 'username', 'email', 'is_active'),
-                    'students' => fn($q) => $q->select('id', 'profile_id', 'school_id', 'admission_number', 'status')
+                    'user' => fn ($q) => $q->select('id', 'username', 'lifecycle', 'force_password_change'),
+                    'students' => fn ($q) => $q->select('id', 'profile_id', 'school_id', 'admission_number', 'status')
                         ->with('school:id,name'),
-                    'staffPositions' => fn($q) => $q->select('id', 'profile_id', 'school_id', 'staff_id_number', 'status')
+                    'staffPositions' => fn ($q) => $q->select('id', 'profile_id', 'school_id', 'staff_id_number', 'status')
                         ->with('school:id,name'),
-                    'guardians' => fn($q) => $q->select('id', 'profile_id', 'school_id')
+                    'guardians' => fn ($q) => $q->select('id', 'profile_id', 'school_id')
                         ->with('wards.school:id,name'),
                 ])
                 ->select([
@@ -126,7 +130,7 @@ class ProfileController extends Controller
             // This trait handles Purity integration, column definitions, windowed/full-load modes, etc.
             $tableData = $query->tableQuery($request, [], [
                 // Optional custom modifiers (e.g., exclude soft-deleted unless requested)
-                fn($q) => $request->boolean('with_trashed')
+                fn ($q) => $request->boolean('with_trashed')
                 ? $q->withTrashed()
                 : $q,
             ]);
@@ -212,8 +216,49 @@ class ProfileController extends Controller
      * - Soft-deleted profiles visible only to authorized users
      *
      * @param  Profile  $profile  The profile to display (route model binding)
-     * @return \Inertia\Response
+     * @return Response
      */
+    /**
+     * Show form to create a Person independently of Student/Staff/Guardian capacity.
+     */
+    public function create(Request $request)
+    {
+        Gate::authorize('create', Profile::class);
+
+        return Inertia::render('Profiles/Create');
+    }
+
+    /**
+     * Persist an independent Person (Profile) without authentication account or role capacity.
+     */
+    public function store(Request $request, PersonService $people)
+    {
+        Gate::authorize('create', Profile::class);
+
+        $validated = $request->validate([
+            'title' => ['nullable', 'string', 'max:50'],
+            'first_name' => ['required', 'string', 'max:100'],
+            'middle_name' => ['nullable', 'string', 'max:100'],
+            'last_name' => ['required', 'string', 'max:100'],
+            'gender' => ['nullable', 'string', 'max:50'],
+            'date_of_birth' => ['nullable', 'date'],
+            'phone' => ['nullable', 'string', 'max:50'],
+            'email' => ['nullable', 'email', 'max:255'],
+            'notes' => ['nullable', 'string', 'max:2000'],
+        ]);
+
+        $person = $people->create($validated);
+
+        activity()
+            ->performedOn($person)
+            ->causedBy($request->user())
+            ->log('Independent person created');
+
+        return redirect()
+            ->route('profiles.show', $person)
+            ->with('success', 'Person created successfully.');
+    }
+
     public function show(Profile $profile)
     {
         // 1. Authorization check via policy
@@ -226,9 +271,10 @@ class ProfileController extends Controller
                     $q->select([
                         'id',
                         'username',
-                        'email',
-                        'is_active',
-                        'must_change_password',
+                        'lifecycle',
+                        'force_password_change',
+                        'auth_email_enabled',
+                        'auth_email_verified_at',
                         'created_at',
                     ]);
                 },
@@ -243,9 +289,9 @@ class ProfileController extends Controller
                         'enrollment_date',
                         'status',
                     ])->with([
-                                'school' => fn($sq) => $sq->select('id', 'name'),
-                                'section' => fn($sq) => $sq->select('id', 'name'),
-                            ]);
+                        'school' => fn ($sq) => $sq->select('id', 'name'),
+                        'section' => fn ($sq) => $sq->select('id', 'name'),
+                    ]);
                 },
 
                 'staffPositions' => function ($q) {
@@ -259,9 +305,9 @@ class ProfileController extends Controller
                         'date_of_employment',
                         'status',
                     ])->with([
-                        'school' => fn($sq) => $sq->select('id', 'name'),
-                        'section' => fn($sq) => $sq->select('id', 'name'),
-                        'department' => fn($sq) => $sq->select('id', 'name'),
+                        'school' => fn ($sq) => $sq->select('id', 'name'),
+                        'section' => fn ($sq) => $sq->select('id', 'name'),
+                        'department' => fn ($sq) => $sq->select('id', 'name'),
                     ]);
                 },
 
@@ -272,7 +318,7 @@ class ProfileController extends Controller
                         'school_id',
                         'notes',
                     ])->with([
-                        'wards.school' => fn($sq) => $sq->select('id', 'name'),
+                        'wards.school' => fn ($sq) => $sq->select('id', 'name'),
                     ]);
                 },
 
@@ -285,8 +331,8 @@ class ProfileController extends Controller
                         'students.admission_number',
                         'students.status',
                     ])->with([
-                        'school' => fn($sq) => $sq->select('id', 'name'),
-                        'section' => fn($sq) => $sq->select('id', 'name'),
+                        'school' => fn ($sq) => $sq->select('id', 'name'),
+                        'section' => fn ($sq) => $sq->select('id', 'name'),
                     ]);
                 },
             ]);
@@ -294,10 +340,10 @@ class ProfileController extends Controller
             // 3. Optional: load soft-deleted items if user has permission
             if (auth()->user()->can('profile.view-deleted')) {
                 $profile->load([
-                    'students' => fn($q) => $q->withTrashed(),
-                    'staffPositions' => fn($q) => $q->withTrashed(),
-                    'guardians' => fn($q) => $q->withTrashed(),
-                    'wards' => fn($q) => $q->withTrashed(),
+                    'students' => fn ($q) => $q->withTrashed(),
+                    'staffPositions' => fn ($q) => $q->withTrashed(),
+                    'guardians' => fn ($q) => $q->withTrashed(),
+                    'wards' => fn ($q) => $q->withTrashed(),
                 ]);
             }
 
@@ -386,7 +432,7 @@ class ProfileController extends Controller
      * - Crumbs provide clear navigation path
      *
      * @param  Profile  $profile  The profile to edit (route model binding)
-     * @return \Inertia\Response
+     * @return Response
      */
     public function edit(Profile $profile)
     {
@@ -412,7 +458,7 @@ class ProfileController extends Controller
             ]),
 
             // Pass avatar URL for preview
-            'avatar_url' => $profile->avatarUrl('medium'),
+            'avatar_url' => $profile->photo_url,
 
             // Authorization flags for frontend (hide/show buttons/features)
             'canUploadAvatar' => Gate::allows('uploadAvatar', $profile),
@@ -468,8 +514,8 @@ class ProfileController extends Controller
      * - Redirect with success message → prevents double-submit issues
      *
      * @param  ProfileUpdateRequest  $request  Form request with validated data
-     * @param  Profile               $profile  The profile to update (route model binding)
-     * @return \Illuminate\Http\RedirectResponse
+     * @param  Profile  $profile  The profile to update (route model binding)
+     * @return RedirectResponse
      */
     public function update(ProfileUpdateRequest $request, Profile $profile)
     {
@@ -545,9 +591,8 @@ class ProfileController extends Controller
      * - Exception handling → user sees helpful message instead of 500 error
      * - No sensitive data in logs
      *
-     * @param  \Illuminate\Http\Request  $request
-     * @param  Profile                   $profile  The profile to update (route model binding)
-     * @return \Illuminate\Http\RedirectResponse
+     * @param  Profile  $profile  The profile to update (route model binding)
+     * @return RedirectResponse
      */
     public function uploadAvatar(Request $request, Profile $profile)
     {
@@ -569,11 +614,11 @@ class ProfileController extends Controller
 
         try {
             // Clear existing avatar (single-file collection)
-            $profile->clearMediaCollection('avatar');
+            $profile->clearMediaCollection('photo');
 
             // Add the new uploaded file
             $profile->addMediaFromRequest('avatar')
-                ->toMediaCollection('avatar');
+                ->toMediaCollection('photo');
 
             return redirect()
                 ->back()
@@ -640,7 +685,7 @@ class ProfileController extends Controller
      * - Integrates with:
      *   - ProfilePolicy ('createLogin' ability)
      *   - UserAccountService (core login creation logic)
-     *   - Events: UserAccountCreated (welcome email, audit)
+     *   - Events: AuthenticationAccountCreated (domain; credentials delivered narrowly when applicable)
      *   - Inertia: redirect with success flash
      * - Used in: admin profile management, manual account setup
      *
@@ -651,10 +696,9 @@ class ProfileController extends Controller
      * - No plain password stored or logged
      * - Transaction handled inside UserAccountService
      *
-     * @param  \Illuminate\Http\Request       $request
-     * @param  Profile                        $profile  The profile to add login to
-     * @param  UserAccountService             $service  Injected service for login creation
-     * @return \Illuminate\Http\RedirectResponse
+     * @param  Profile  $profile  The profile to add login to
+     * @param  UserAccountService  $service  Injected service for login creation
+     * @return RedirectResponse
      */
     public function createLogin(Request $request, Profile $profile, UserAccountService $service)
     {
@@ -668,7 +712,9 @@ class ProfileController extends Controller
             ]);
         }
 
-        // Validate incoming data
+        // Validate incoming data. Administrator-supplied passwords are not accepted:
+        // accounts are provisioned without a usable secret; the holder sets a password
+        // through the approved activation / force-change flow. (No plaintext email delivery.)
         $validated = $request->validate([
             'username' => [
                 'nullable',
@@ -677,41 +723,28 @@ class ProfileController extends Controller
                 'unique:users,username',
                 'regex:/^[a-zA-Z0-9._-]+$/',
             ],
-            'password' => [
-                'nullable',
-                'string',
-                'min:8',
-                'confirmed', // requires password_confirmation field
-            ],
-            'roles' => [
-                'nullable',
-                'array',
-            ],
-            'roles.*' => [
-                'string',
-                'exists:roles,name',
-            ],
         ], [
             'username.regex' => 'Username may only contain letters, numbers, dots, underscores, and hyphens.',
-            'password.min' => 'Password must be at least 8 characters.',
-            'password.confirmed' => 'Password confirmation does not match.',
         ]);
 
         try {
-            // Delegate to reusable service
-            $service->createForProfile(
-                profile: $profile,
+            // Delegate to reusable service — provisioned, no password material.
+            $account = $service->createForPerson(
+                person: $profile,
                 data: [
                     'username' => $validated['username'] ?? null,
-                    'password' => $validated['password'] ?? null,
+                    // Intentionally omit password: holder sets credential via activation.
                 ],
                 options: [
-                    'roles' => $validated['roles'] ?? [],
-                    'autoGenerateUsername' => true,
-                    'mustChangePassword' => true,
-                    'sendWelcome' => true,
+                    'lifecycle' => 'provisioned',
+                    'force_password_change' => true,
+                    'auto_generate_username' => true,
+                    'send_notification' => true,
                 ]
             );
+
+            // Role assignment is not part of account provisioning.
+            // Assign roles through the Authorization / role-management domain only.
 
             return redirect()
                 ->route('profiles.show', $profile)
@@ -771,7 +804,7 @@ class ProfileController extends Controller
      * - Integrates with:
      *   - ProfilePolicy (authorization)
      *   - UserAccountService (core reset logic + event firing)
-     *   - Events: UserAccountCreated (welcome/reset notification)
+     *   - Events: AuthenticationAccountCreated / controlled credential delivery
      *   - Inertia: redirect with flash messages
      *
      * Security & Best Practices:
@@ -781,120 +814,51 @@ class ProfileController extends Controller
      * - Transaction handled inside UserAccountService
      * - Early exit on no User → prevents unnecessary service call
      *
-     * @param  \Illuminate\Http\Request       $request
-     * @param  Profile                        $profile  The profile whose User password to reset
-     * @param  UserAccountService             $service  Injected service for password reset
-     * @return \Illuminate\Http\RedirectResponse
+     * @param  Profile  $profile  The profile whose User password to reset
+     * @param  UserAccountService  $service  Injected service for password reset
+     * @return RedirectResponse
      */
     public function resetPassword(Request $request, Profile $profile, UserAccountService $service)
     {
-        // Authorize via policy (self-reset or admin force-reset)
         Gate::authorize('resetPassword', $profile);
 
-        // Early validation: must have linked User account
-        if (!$profile->user) {
+        if (! $profile->user) {
             throw ValidationException::withMessages([
-                'login' => 'This profile has no associated login account to reset.',
+                'profile' => 'This person has no authentication account.',
             ]);
         }
 
-        $isSelfReset = $request->user()->id === $profile->user_id;
+        $isSelf = auth()->id() === $profile->user_id;
 
-        try {
-            // Delegate reset to reusable service
-            $plainPassword = $service->resetPassword(
-                user: $profile->user,
-                notify: $request->boolean('notify', true)
-            );
-
-            // Admin force-reset: show new password once (with strong warning)
-            if (!$isSelfReset) {
-                return redirect()
-                    ->back()
-                    ->with('warning', "Password reset successful for {$profile->full_name}. New password (shown once): <strong>{$plainPassword}</strong><br><br><strong>Important:</strong> Share this securely and require immediate change on first login.")
-                    ->with('preserveScroll', true);
-            }
-
-            // Self-initiated reset: standard success message (link sent)
+        if ($isSelf) {
+            // Self-service must use the OTP password-recovery flow, not an undisclosed random password.
+            // Authenticated self-service uses the normal password update endpoint, not guest recovery.
             return redirect()
                 ->back()
-                ->with('success', 'Password reset link has been sent to your email. Please check your inbox (including spam/junk).')
-                ->with('preserveScroll', true);
-
-        } catch (ValidationException $e) {
-            // Re-throw validation errors for frontend
-            throw $e;
-        } catch (\Exception $e) {
-            // Log unexpected failures
-            Log::error('Profile password reset failed', [
-                'profile_id' => $profile->id,
-                'user_id' => auth()->id(),
-                'school_id' => GetSchoolModel()?->id,
-                'is_self' => $isSelfReset,
-                'message' => $e->getMessage(),
-                'trace' => $e->getTraceAsString(),
-            ]);
-
-            return redirect()
-                ->back()
-                ->with('error', 'Failed to reset password. Please try again or contact support.')
-                ->with('preserveScroll', true);
+                ->with('status', 'Use the account password form to change your password while signed in.');
         }
+
+        // Administrator requires password change: flag only — no temporary credential.
+        $service->requirePasswordChange($profile->user, true);
+
+        activity()
+            ->performedOn($profile->user)
+            ->causedBy(auth()->user())
+            ->withProperties(['profile_id' => $profile->id])
+            ->log('Administrator required password change');
+
+        return redirect()
+            ->back()
+            ->with('success', 'The account must change its password on next login. No temporary password was issued.');
     }
 
-    /**
-     * Soft-delete one or more profiles (bulk support).
-     *
-     * This method handles both single and bulk soft-deletion of profiles.
-     * It receives an array of profile IDs (via request input 'ids') to support
-     * bulk actions from the profiles index table.
-     *
-     * Important Architecture Notes:
-     *   - Only soft-deletes profiles (does not force-delete)
-     *   - Cascade behavior is handled in Profile model boot method
-     *     (roles like Student/Staff/Guardian are soft-deleted; User may be affected)
-     *   - No direct hard deletion here — forceDelete is a separate method
-     *   - Bulk mode: processes multiple IDs efficiently in one transaction
-     *   - Single mode: supports classic resource route (/{id}/delete)
-     *
-     * Features / Problems Solved:
-     * - Bulk delete support: accepts array of IDs (from DataTable bulk actions)
-     * - Atomic transaction: all deletes succeed or none do
-     * - Authorization: checks 'delete' permission on each profile individually
-     * - Performance: uses chunked delete to avoid memory issues on large bulks
-     * - Error handling: partial failures reported clearly, logs full context
-     * - User-friendly: success message shows count of deleted profiles
-     * - Security: prevents unauthorized bulk deletes via policy check per profile
-     * - Accessibility: redirect preserves filters/search state
-     * - Extensibility: easy to add pre-delete hooks (e.g. audit, notifications)
-     *
-     * Fits into User Management Module:
-     * - Main deletion endpoint for profiles (admin-only)
-     * - Called from:
-     *   - Profiles/Index.vue (bulk action button: "Delete Selected")
-     *   - Profiles/Show.vue (single delete button)
-     * - Integrates with:
-     *   - ProfilePolicy ('delete' ability)
-     *   - Inertia: redirect with flash message + preserved filters
-     *   - Model boot: cascades soft-delete to related roles/User
-     *
-     * Security & Best Practices:
-     * - Gate::authorize('delete', $profile) → per-profile check (not just global)
-     * - Uses chunk() for large bulks → avoids memory exhaustion
-     * - Transaction: rollback on any failure
-     * - No plain IDs in logs (only count & user context)
-     * - Redirect with success count → clear feedback
-     *
-     * @param  \Illuminate\Http\Request  $request
-     * @return \Illuminate\Http\RedirectResponse
-     */
     public function destroy(Request $request)
     {
         // Expect 'ids' as array (bulk) or single ID as route param fallback
         $ids = $request->input('ids', []);
 
         // Support classic single-resource route (/{id}/delete)
-        if (!$ids && $request->route('profile')) {
+        if (! $ids && $request->route('profile')) {
             $ids = [$request->route('profile')->id];
         }
 
@@ -906,7 +870,7 @@ class ProfileController extends Controller
         }
 
         // Cast to array and sanitize (prevent injection)
-        $ids = array_filter(array_map('intval', (array) $ids));
+        $ids = array_values(array_filter((array) $ids, fn ($id) => is_string($id) && Str::isUuid($id)));
 
         if (empty($ids)) {
             return redirect()
@@ -943,7 +907,7 @@ class ProfileController extends Controller
                 ->with('success', $message)
                 ->with('preserveScroll', true);
 
-        } catch (\Illuminate\Auth\Access\AuthorizationException $e) {
+        } catch (AuthorizationException $e) {
             // Specific handling for permission failure
             return redirect()
                 ->back()
@@ -1011,8 +975,7 @@ class ProfileController extends Controller
      * - No sensitive data in logs (only count & user context)
      * - Redirect with success count → clear feedback
      *
-     * @param  \Illuminate\Http\Request  $request
-     * @return \Illuminate\Http\RedirectResponse
+     * @return RedirectResponse
      */
     public function restore(Request $request)
     {
@@ -1020,7 +983,7 @@ class ProfileController extends Controller
         $ids = $request->input('ids', []);
 
         // Support classic single-resource route (/{id}/restore)
-        if (!$ids && $request->route('profile')) {
+        if (! $ids && $request->route('profile')) {
             $ids = [$request->route('profile')->id];
         }
 
@@ -1032,7 +995,7 @@ class ProfileController extends Controller
         }
 
         // Cast to array and sanitize (prevent injection)
-        $ids = array_filter(array_map('intval', (array) $ids));
+        $ids = array_values(array_filter((array) $ids, fn ($id) => is_string($id) && Str::isUuid($id)));
 
         if (empty($ids)) {
             return redirect()
@@ -1071,7 +1034,7 @@ class ProfileController extends Controller
                 ->with('success', $message)
                 ->with('preserveScroll', true);
 
-        } catch (\Illuminate\Auth\Access\AuthorizationException $e) {
+        } catch (AuthorizationException $e) {
             // Specific handling for permission failure
             return redirect()
                 ->back()
@@ -1141,16 +1104,66 @@ class ProfileController extends Controller
      * - Redirect with success count → clear feedback
      * - Double confirmation strongly recommended in frontend
      *
-     * @param  \Illuminate\Http\Request  $request
-     * @return \Illuminate\Http\RedirectResponse
+     * @return RedirectResponse
      */
     public function forceDelete(Request $request)
+    {
+        // Per-instance authorization inside the transaction loop
+
+        $validated = $request->validate([
+            'ids' => ['required', 'array', 'min:1'],
+            'ids.*' => ['uuid', 'exists:profiles,id'],
+            'reason' => ['required', 'string', 'min:5', 'max:1000'],
+        ]);
+
+        $reason = $validated['reason'];
+
+        DB::transaction(function () use ($validated, $reason) {
+            foreach ($validated['ids'] as $id) {
+                /** @var Profile $person */
+                $person = Profile::withTrashed()->with(['user', 'students', 'staffPositions', 'guardians'])->findOrFail($id);
+
+                Gate::authorize('forceDelete', $person);
+
+                // Specialized profiles
+                $person->students()->each(function ($s) {
+                    $s->forceDelete();
+                });
+                $person->staffPositions()->each(function ($s) {
+                    $s->forceDelete();
+                });
+                $person->guardians()->each(function ($g) {
+                    $g->forceDelete();
+                });
+
+                $account = $person->user;
+                $person->forceDelete();
+
+                if ($account) {
+                    $account->delete();
+                }
+
+                activity()
+                    ->causedBy(auth()->user())
+                    ->withProperties([
+                        'profile_id' => $id,
+                        'reason' => $reason,
+                        'account_id' => $account?->id,
+                    ])
+                    ->log('Person force-deleted with linked account and specialized profiles');
+            }
+        });
+
+        return redirect()->back()->with('success', 'Selected people permanently deleted.');
+    }
+
+    public function forceDelete_disabled_legacy(Request $request)
     {
         // Expect 'ids' as array (bulk) or single ID as route param fallback
         $ids = $request->input('ids', []);
 
         // Support classic single-resource route (/{id}/force-delete)
-        if (!$ids && $request->route('profile')) {
+        if (! $ids && $request->route('profile')) {
             $ids = [$request->route('profile')->id];
         }
 
@@ -1162,7 +1175,7 @@ class ProfileController extends Controller
         }
 
         // Sanitize IDs (force integers)
-        $ids = array_filter(array_map('intval', (array) $ids));
+        $ids = array_values(array_filter((array) $ids, fn ($id) => is_string($id) && Str::isUuid($id)));
 
         if (empty($ids)) {
             return redirect()
@@ -1201,7 +1214,7 @@ class ProfileController extends Controller
                 ->with('success', $message)
                 ->with('preserveScroll', true);
 
-        } catch (\Illuminate\Auth\Access\AuthorizationException $e) {
+        } catch (AuthorizationException $e) {
             // Permission denied on one or more profiles
             return redirect()
                 ->back()
@@ -1272,11 +1285,16 @@ class ProfileController extends Controller
      * - No personal data overwritten (target keeps its own name/photo/etc.)
      * - Force-delete only after successful transfer
      *
-     * @param  \Illuminate\Http\Request  $request
-     * @param  Profile                   $profile  The source profile to merge (route model binding)
-     * @return \Illuminate\Http\RedirectResponse
+     * @param  Profile  $profile  The source profile to merge (route model binding)
+     * @return RedirectResponse
      */
     public function merge(Request $request, Profile $profile)
+    {
+        // Phase 1: defective merge disabled. Duplicate resolution is deferred to Phase 7.
+        abort(410, 'Profile merge is disabled. Identity resolution belongs to a later phase.');
+    }
+
+    public function merge_disabled_legacy(Request $request, Profile $profile)
     {
         // Authorize merge on the source profile
         Gate::authorize('merge', $profile);
@@ -1316,7 +1334,7 @@ class ProfileController extends Controller
                 // Transfer wards (student_guardian pivot)
                 // Sync replaces old links with new ones (removes old, adds to target)
                 $wardIds = $profile->wards()->pluck('students.id')->toArray();
-                if (!empty($wardIds)) {
+                if (! empty($wardIds)) {
                     $target->wards()->syncWithoutDetaching($wardIds);
                     $profile->wards()->detach($wardIds);
                 }
@@ -1341,7 +1359,6 @@ class ProfileController extends Controller
 
         } catch (ValidationException $e) {
             throw $e; // Let Laravel handle validation errors
-
         } catch (\Exception $e) {
             // Log failure with context
             Log::error('Profile merge failed', [
@@ -1404,16 +1421,21 @@ class ProfileController extends Controller
      * - No sensitive data logged (only count & context)
      * - Redirect with success count → clear feedback
      *
-     * @param  \Illuminate\Http\Request  $request
-     * @return \Illuminate\Http\RedirectResponse
+     * @return RedirectResponse
      */
     public function toggleStatus(Request $request)
+    {
+        // Phase 1: account suspension/restriction is out of scope. is_active removed.
+        abort(410, 'Account status toggle is disabled until the restrictions capability exists.');
+    }
+
+    public function toggleStatus_disabled_legacy(Request $request)
     {
         // Expect 'ids' as array (bulk) or single ID as route param fallback
         $ids = $request->input('ids', []);
 
         // Support classic single-resource route (/{profile}/toggle-status)
-        if (!$ids && $request->route('profile')) {
+        if (! $ids && $request->route('profile')) {
             $ids = [$request->route('profile')->id];
         }
 
@@ -1425,7 +1447,7 @@ class ProfileController extends Controller
         }
 
         // Sanitize IDs
-        $ids = array_filter(array_map('intval', (array) $ids));
+        $ids = array_values(array_filter((array) $ids, fn ($id) => is_string($id) && Str::isUuid($id)));
 
         if (empty($ids)) {
             return redirect()
@@ -1447,18 +1469,18 @@ class ProfileController extends Controller
 
                         // Prevent self-toggle
                         if ($profile->user_id === auth()->id()) {
-                            throw new \Illuminate\Auth\Access\AuthorizationException(
+                            throw new AuthorizationException(
                                 'You cannot toggle your own account status.'
                             );
                         }
 
                         // Check for linked User
-                        if (!$profile->user) {
+                        if (! $profile->user) {
                             throw new \Exception("Profile ID {$profile->id} has no linked User account.");
                         }
 
                         // Toggle
-                        $newStatus = !$profile->user->is_active;
+                        $newStatus = ! $profile->user->is_active;
                         $profile->user->update(['is_active' => $newStatus]);
 
                         $toggledCount++;
@@ -1481,7 +1503,7 @@ class ProfileController extends Controller
                 ->with('success', $message)
                 ->with('preserveScroll', true);
 
-        } catch (\Illuminate\Auth\Access\AuthorizationException $e) {
+        } catch (AuthorizationException $e) {
             return redirect()
                 ->back()
                 ->with('error', $e->getMessage() ?: 'You do not have permission to toggle status for one or more selected profiles.')

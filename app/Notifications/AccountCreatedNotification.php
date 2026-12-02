@@ -4,53 +4,34 @@ namespace App\Notifications;
 
 use App\Models\User;
 use Illuminate\Bus\Queueable;
-use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
+/**
+ * Account-created notice. Never includes plaintext credentials.
+ * Activation and first-login password setup use the existing provisional /
+ * force-password-change flows — not email-delivered secrets.
+ */
 class AccountCreatedNotification extends Notification
 {
     use Queueable;
 
-    /**
-     * Create a new notification instance.
-     */
-    public function __construct(User $user)
-    {
-        $this->user = $user;
-        // TODO : add more details if needed
-    }
+    public function __construct(
+        public User $user,
+    ) {}
 
-    /**
-     * Get the notification's delivery channels.
-     *
-     * @return array<int, string>
-     */
     public function via(object $notifiable): array
     {
         return ['mail'];
     }
 
-    /**
-     * Get the mail representation of the notification.
-     */
     public function toMail(object $notifiable): MailMessage
     {
         return (new MailMessage)
-                    ->line('The introduction to the notification.')
-                    ->action('Notification Action', url('/'))
-                    ->line('Thank you for using our application!');
-    }
-
-    /**
-     * Get the array representation of the notification.
-     *
-     * @return array<string, mixed>
-     */
-    public function toArray(object $notifiable): array
-    {
-        return [
-            //
-        ];
+            ->subject('Your school manager account')
+            ->line('An authentication account was created for you.')
+            ->line('Username: '.$this->user->username)
+            ->line('If a first sign-in password change is required, you will be guided after authenticating.')
+            ->action('Sign in', url('/login'));
     }
 }
