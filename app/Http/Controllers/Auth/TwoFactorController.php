@@ -72,6 +72,9 @@ class TwoFactorController extends Controller
 
     /**
      * Disable MFA after a valid TOTP (enrollment/management path).
+     *
+     * Accounts with mandatory password replacement pending must complete MFA challenge
+     * and the restricted password change first — MFA must not be dropped to switch to email OTP.
      */
     public function disable(Request $request)
     {
@@ -83,6 +86,12 @@ class TwoFactorController extends Controller
 
         if (! $user->hasTwoFactorEnabled()) {
             return redirect()->route('profile.edit')->with('info', 'Two-factor authentication is not enabled.');
+        }
+
+        if (method_exists($user, 'requiresPasswordChange') && $user->requiresPasswordChange()) {
+            throw ValidationException::withMessages([
+                'code' => 'Complete the required password change before disabling two-factor authentication.',
+            ]);
         }
 
         // Require a current TOTP before disabling (not a recovery code for this path).

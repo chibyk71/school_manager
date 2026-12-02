@@ -524,4 +524,129 @@ class PersonAuthenticationR13ForceChangeAndRecoveryTest extends TestCase
         $this->assertNotNull($req->initiator_token_hash);
     }
 
+    public function test_mfa_challenge_reachable_without_active_academic_session(): void
+    {
+        $user = $this->enableMfa($this->makeActiveUser('mfa_no_session'));
+        $user->force_password_change = false;
+        $user->save();
+
+        // Ensure academic facade has no current session for this request context.
+        $this->actingAs($user);
+        $this->get('/2fa/challenge')->assertOk();
+
+        $totp = $user->fresh()->makeTwoFactorCode();
+        $this->post('/2fa/verify', ['code' => $totp])
+            ->assertRedirect();
+        $this->assertNotNull(session('auth.2fa_confirmed_at'));
+    }
+
+    public function test_mfa_cannot_be_disabled_while_force_password_change_pending(): void
+    {
+        $user = $this->enableMfa($this->makeActiveUser('mfa_no_disable'));
+        $user->force_password_change = true;
+        $user->save();
+
+        $this->actingAs($user);
+
+        $totp = $user->fresh()->makeTwoFactorCode();
+        $this->post('/2fa/disable', ['code' => $totp])
+            ->assertRedirect(route('2fa.challenge'));
+
+        $this->assertTrue($user->fresh()->hasTwoFactorEnabled());
+        $this->assertTrue((bool) $user->fresh()->force_password_change);
+
+        // Email OTP path must not substitute for MFA while force-change is pending.
+        $this->post(route('password.force.otp.send'))
+            ->assertSessionHasErrors('otp');
+        $this->assertTrue($user->fresh()->hasTwoFactorEnabled());
+    }
+
+    public function test_email_password_reset_revokes_all_device_tracker_sessions(): void
+    {
+        config(['session.driver' => 'database', 'session.table' => 'sessions']);
+
+        $user = $this->makeActiveUser('reset_all_sessions', 'password123', 'reset-all@test.com');
+        $user->forceFill([
+            'auth_email_verified_at' => now(),
+            'auth_email_enabled' => true,
+        ])->save();
+
+        if (Schema::hasTable('sessions')) {
+            DB::table('sessions')->insert([
+                [
+                    'id' => 'sid-a-'.bin2hex(random_bytes(8)),
+                    'user_id' => $user->id,
+                    'ip_address' => '127.0.0.1',
+                    'user_agent' => 'test',
+                    'payload' => base64_encode('x'),
+                    'last_activity' => time(),
+                ],
+                [
+                    'id' => 'sid-b-'.bin2hex(random_bytes(8)),
+                    'user_id' => $user->id,
+                    'ip_address' => '127.0.0.1',
+                    'user_agent' => 'test',
+                    'payload' => base64_encode('y'),
+                    'last_activity' => time(),
+                ],
+            ]);
+        }
+
+        if (Schema::hasTable('device_sessions')) {
+            foreach (['dt-a', 'dt-b'] as $uuid) {
+                DB::table('device_sessions')->insert([
+                    'uuid' => $uuid,
+                    'user_id' => $user->id,
+                    'device_uuid' => 'dev-'.$uuid,
+                    'status' => 'active',
+                    'started_at' => now(),
+                    'last_activity_at' => now(),
+                ]);
+            }
+        }
+
+        if (Schema::hasTable('personal_access_tokens')) {
+            DB::table('personal_access_tokens')->insert([
+                'tokenable_type' => User::class,
+                'tokenable_id' => $user->id,
+                'name' => 'test-token',
+                'token' => hash('sha256', 'plain-token-value'),
+                'abilities' => json_encode(['*']),
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+        }
+
+        $otp = app(Otp::class)->generate('reset-all@test.com', 'numeric', 6, 10);
+
+        $response = $this->post('/reset-password', [
+            'token' => $otp->token,
+            'email' => 'reset-all@test.com',
+            'password' => 'new-secure-password-99',
+            'password_confirmation' => 'new-secure-password-99',
+        ]);
+
+        $response->assertRedirect(route('login'));
+        $this->assertTrue(Hash::check('new-secure-password-99', $user->fresh()->password));
+
+        if (Schema::hasTable('sessions')) {
+            $this->assertSame(0, (int) DB::table('sessions')->where('user_id', $user->id)->count());
+        }
+        if (Schema::hasTable('device_sessions')) {
+            $this->assertSame(
+                0,
+                (int) DB::table('device_sessions')->where('user_id', $user->id)->whereNull('finished_at')->count()
+            );
+        }
+        if (Schema::hasTable('personal_access_tokens')) {
+            $this->assertSame(
+                0,
+                (int) DB::table('personal_access_tokens')
+                    ->where('tokenable_type', User::class)
+                    ->where('tokenable_id', $user->id)
+                    ->count()
+            );
+        }
+    }
+
 }

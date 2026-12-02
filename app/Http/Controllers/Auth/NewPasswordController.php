@@ -138,17 +138,35 @@ class NewPasswordController extends Controller
 
             event(new PasswordReset($user));
 
-            // Online recovery completion: revoke other sessions/tokens (guest has no current session to preserve).
-            app(SessionRevocationService::class)->revokeOtherSessionsAndTokens($user, null);
+            // Email password reset is recovery without an authenticated session to preserve.
+            // Revoke all Laravel sessions, DeviceTracker sessions, and Sanctum tokens.
+            $revocationOutcome = app(SessionRevocationService::class)->revokeAllSessionsAndTokens($user, $request);
+            if ($revocationOutcome['outcome'] !== SessionRevocationService::OUTCOME_COMPLETE) {
+                Log::warning('Password reset: session revocation incomplete', [
+                    'user_id' => $user->id,
+                    'outcome' => $revocationOutcome['outcome'],
+                    'details' => $revocationOutcome['details'],
+                ]);
+            }
 
             $this->clearAttempts($throttleKey);
 
             if ($request->expectsJson()) {
-                return response()->json(['message' => 'Password reset successfully.'], 200);
+                return response()->json([
+                    'message' => 'Password reset successfully.',
+                    'revocation_outcome' => $revocationOutcome['outcome'],
+                ], 200);
             }
 
-            return redirect()->route('login')
-                ->with('status', 'Password reset successfully.');
+            $redirect = redirect()->route('login')->with('status', 'Password reset successfully.');
+            if ($revocationOutcome['outcome'] !== SessionRevocationService::OUTCOME_COMPLETE) {
+                $redirect = $redirect->with(
+                    'status',
+                    'Password reset successfully. Some device sessions may still be active; sign out elsewhere if needed.'
+                );
+            }
+
+            return $redirect;
         } catch (\Illuminate\Validation\ValidationException $e) {
             throw $e;
         } catch (\Exception $e) {

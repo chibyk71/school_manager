@@ -34,7 +34,13 @@ class EnsureTwoFactorVerified
 
         $forcePending = method_exists($user, 'requiresPasswordChange') && $user->requiresPasswordChange();
 
-        // Challenge and management routes must remain reachable without a prior marker.
+        // While mandatory password replacement is pending, MFA management (enable/confirm/disable)
+        // must not be reachable — only the challenge/verify path (and force-change after proof).
+        if ($forcePending && $request->routeIs(['2fa.disable', '2fa.enable', '2fa.confirm'])) {
+            return redirect()->route('2fa.challenge');
+        }
+
+        // Challenge and (when not force-pending) management routes remain reachable without a prior marker.
         if ($request->routeIs([
             '2fa.challenge',
             '2fa.verify',

@@ -22,6 +22,12 @@ const form = useForm({
     school_id: null, // Include if needed for multi-tenant
 });
 
+const showOfflineRecovery = ref(false);
+const offlineForm = useForm({
+    login: '',
+    school_id: '',
+});
+
 const submit = () => {
     form.post(route('login'), {
         onSuccess: () => {
@@ -40,7 +46,19 @@ const submit = () => {
     });
 };
 
-// Auto-detect login type (email vs enrollment_id)
+const submitOfflineRecovery = () => {
+    offlineForm.post(route('password.offline.initiate'), {
+        preserveScroll: true,
+        onSuccess: () => {
+            toast.add({
+                severity: 'success',
+                summary: 'Request submitted',
+                detail: 'If eligible, your school can approve identity-verified recovery.',
+                life: 6000,
+            });
+        },
+    });
+};
 
 </script>
 
@@ -105,6 +123,24 @@ const submit = () => {
                     </div>
                     <div class="text-center text-sm" v-if="false && canRegister">
                         <p class="font-normal text-gray-600 dark:text-gray-400 mb-0">Don't have an account? <Link :href="route('register')" class="hover-a text-primary">Create Account</Link></p>
+                    </div>
+                    <div class="mt-4 border-t pt-4 text-center text-sm">
+                        <button type="button" class="text-primary hover:underline" @click="showOfflineRecovery = !showOfflineRecovery">
+                            Offline identity recovery
+                        </button>
+                        <div v-if="showOfflineRecovery" class="mt-3 space-y-2 text-left">
+                            <p class="text-color-secondary text-xs">
+                                Request identity-verified recovery for your school. You must complete redemption from this browser after approval.
+                            </p>
+                            <InputText v-model="offlineForm.login" placeholder="Username or email" fluid class="mb-2" />
+                            <InputText v-model="offlineForm.school_id" placeholder="School ID" fluid class="mb-2" />
+                            <Message v-if="offlineForm.errors.login" severity="error">{{ offlineForm.errors.login }}</Message>
+                            <Message v-if="offlineForm.errors.school_id" severity="error">{{ offlineForm.errors.school_id }}</Message>
+                            <Button type="button" label="Request recovery" size="small" :loading="offlineForm.processing" fluid @click="submitOfflineRecovery" />
+                            <Link :href="route('password.offline.redeem.form')" class="block text-xs text-primary hover:underline">
+                                Already approved? Complete recovery
+                            </Link>
+                        </div>
                     </div>
                 </template>
             </Card>
