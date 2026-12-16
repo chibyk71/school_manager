@@ -231,9 +231,11 @@ class PersonAuthenticationR13FoundationTest extends TestCase
     public function test_school_controller_store_ignores_contact_email_for_admin_trigger(): void
     {
         $actor = $this->makeActiveUser('http_school_creator');
-        $this->actingAs($actor);
+        $this->grantPermission($actor, 'school.create');
+        $this->actingAs($actor->fresh());
 
         $usersBefore = User::query()->count();
+        $profilesBefore = Profile::query()->count();
 
         $response = $this->post(route('schools.store'), [
             'name' => 'HTTP Contact School',
@@ -241,16 +243,16 @@ class PersonAuthenticationR13FoundationTest extends TestCase
             'contact_name' => 'Reception',
         ]);
 
-        // May 403 without school create permission — still assert no admin side effect when allowed.
-        if (in_array($response->status(), [403, 401], true)) {
-            $this->markTestSkipped('schools.store unauthorized without SchoolPolicy fixture');
-        }
-
+        $response->assertRedirect();
         $this->assertSame($usersBefore, User::query()->count());
+        $this->assertSame($profilesBefore, Profile::query()->count());
         $this->assertDatabaseHas('schools', [
             'name' => 'HTTP Contact School',
             'email' => 'only-contact@example.com',
         ]);
+        $school = School::query()->where('name', 'HTTP Contact School')->first();
+        $this->assertNotNull($school);
+        $this->assertFalse($school->users()->exists());
     }
 
     // ------------------------------------------------------------------
