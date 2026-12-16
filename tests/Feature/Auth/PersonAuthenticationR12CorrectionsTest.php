@@ -206,6 +206,8 @@ class PersonAuthenticationR12CorrectionsTest extends TestCase
             'password' => 'password123',
         ], ['lifecycle' => AccountLifecycle::Active, 'send_notification' => false]);
 
+        // Outer group: profile.view-any. Action: profile.create-login (null team).
+        $this->grantPermission($actor, 'profile.view-any');
         $this->grantPermission($actor, 'profile.create-login');
 
         $person = Profile::factory()->create(['email' => 'nologin@example.com']);
@@ -217,7 +219,7 @@ class PersonAuthenticationR12CorrectionsTest extends TestCase
             // No password → Provisioned lifecycle; holder sets credential later.
         ]);
 
-        $response->assertRedirect();
+        $response->assertRedirect(route('profiles.show', $person));
         $person->refresh();
         $this->assertNotNull($person->user_id);
         $account = User::find($person->user_id);
