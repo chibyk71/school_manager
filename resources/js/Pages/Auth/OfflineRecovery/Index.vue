@@ -51,7 +51,10 @@ const reject = (id: string) => {
 
 <template>
     <Head title="Offline password recovery" />
-    <AuthenticatedLayout>
+    <AuthenticatedLayout
+        title="Offline password recovery"
+        :crumb="[]"
+    >
         <template #header>
             <h1 class="text-xl font-semibold">Offline password recovery</h1>
         </template>
