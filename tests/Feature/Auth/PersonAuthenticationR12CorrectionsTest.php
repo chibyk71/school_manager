@@ -7,7 +7,6 @@ use App\Events\TenantAdminCreated;
 use App\Models\Profile;
 use App\Models\School;
 use App\Models\User;
-use App\Services\SchoolService;
 use App\Services\Student\Concerns\DispatchesLifecycleNotifications;
 use App\Services\UserManagement\TenantAdminBootstrapService;
 use App\Services\UserManagement\UserAccountService;
@@ -62,69 +61,9 @@ class PersonAuthenticationR12CorrectionsTest extends TestCase
         $this->assertSame(1, (int) $counted->active_users_count);
     }
 
-    public function test_assign_admin_existing_account_by_id_not_email(): void
-    {
-        $school = School::factory()->create();
-        $accounts = app(UserAccountService::class);
-        $person = Profile::factory()->create(['email' => 'admin@example.com']);
-        $existing = $accounts->createForPerson($person, [
-            'username' => 'exist_admin',
-            'password' => 'password123',
-        ], ['lifecycle' => AccountLifecycle::Active, 'send_notification' => false]);
-
-        $service = app(SchoolService::class);
-        // Bypass permitted() if helper requires permissions — call inside acting context when available.
-        try {
-            $assigned = $service->assignAdmin(['account_id' => $existing->id], $school);
-        } catch (\Throwable $e) {
-            $msg = strtolower($e->getMessage());
-            if (
-                str_contains($msg, 'permission')
-                || str_contains($msg, 'permitted')
-                || str_contains($msg, 'unauthorized')
-            ) {
-                $this->markTestSkipped('assignAdmin permission helper requires seeded roles in this environment');
-            }
-            throw $e;
-        }
-
-        $this->assertTrue($assigned->schools()->where('schools.id', $school->id)->exists());
-        $this->assertSame($existing->id, $assigned->id);
-        // No second Person created
-        $this->assertSame(1, Profile::query()->where('email', 'admin@example.com')->count());
-    }
-
-    public function test_assign_admin_new_person_does_not_reuse_email_match(): void
-    {
-        $school = School::factory()->create();
-        // Pre-existing Person with same email, no account
-        Profile::factory()->create(['email' => 'newadmin@example.com', 'first_name' => 'Other']);
-
-        $service = app(SchoolService::class);
-        try {
-            $assigned = $service->assignAdmin([
-                'first_name' => 'New',
-                'last_name' => 'Admin',
-                'email' => 'newadmin@example.com',
-                'password' => 'password123',
-            ], $school);
-        } catch (\Throwable $e) {
-            $msg = strtolower($e->getMessage());
-            if (
-                str_contains($msg, 'permission')
-                || str_contains($msg, 'permitted')
-                || str_contains($msg, 'unauthorized')
-            ) {
-                $this->markTestSkipped('assignAdmin permission helper requires seeded roles in this environment');
-            }
-            throw $e;
-        }
-
-        $this->assertNotNull($assigned->profile);
-        $this->assertSame('New', $assigned->profile->first_name);
-        // Two persons share the email string; identity is not matched by email.
-        $this->assertSame(2, Profile::query()->whereRaw('LOWER(email) = ?', ['newadmin@example.com'])->count());
-    }
+    // Assign-admin by account_id and explicit-email-without-reuse coverage lives in
+    // PersonAuthenticationR13FoundationTest (actingWithAssignAdmin + grantPermission fixtures).
+    // The former R12 skip-on-permission variants were removed as redundant duplicates.
 
     public function test_lifecycle_notification_recipients_exclude_provisioned_and_deleted_person(): void
     {
@@ -267,43 +206,52 @@ class PersonAuthenticationR12CorrectionsTest extends TestCase
             'password' => 'password123',
         ], ['lifecycle' => AccountLifecycle::Active, 'send_notification' => false]);
 
-        // Grant permission if Laratrust is available
-        if (method_exists($actor, 'givePermission')) {
-            try {
-                $actor->givePermission('profile.create-login');
-            } catch (\Throwable) {
-            }
-        }
+        $this->grantPermission($actor, 'profile.create-login');
 
         $person = Profile::factory()->create(['email' => 'nologin@example.com']);
         $this->assertNull($person->user_id);
 
-        $this->actingAs($actor);
+        $this->actingAs($actor->fresh());
 
         $response = $this->post(route('profiles.create-login', $person), [
-            // No password → Provisioned
+            // No password → Provisioned lifecycle; holder sets credential later.
         ]);
 
-        // May 403 without full permission seed — accept 403 as environment limitation.
-        if (in_array($response->status(), [403, 401], true)) {
-            $this->markTestSkipped('profiles.create-login requires profile.create-login permission seed');
-        }
-
-        // Policy/middleware may redirect rather than attach when unauthorized.
-        if ($response->status() >= 400) {
-            $this->markTestSkipped('profiles.create-login not fully authorized in this environment (HTTP '.$response->status().')');
-        }
-
+        $response->assertRedirect();
         $person->refresh();
-        if ($person->user_id === null) {
-            $this->markTestSkipped('profiles.create-login did not provision (authorization or route middleware blocked silently)');
-        }
         $this->assertNotNull($person->user_id);
         $account = User::find($person->user_id);
+        $this->assertNotNull($account);
         $this->assertTrue($account->isProvisioned());
-        // No automatic roles from provisioning
+        // Role assignment is outside account provisioning.
         if (method_exists($account, 'roles')) {
             $this->assertSame(0, $account->roles()->count());
         }
+    }
+
+    /**
+     * Mirror R13 foundation grantPermission: seed permission + permission_user pivot.
+     */
+    private function grantPermission(User $user, string $name, ?School $school = null): void
+    {
+        if (! \Illuminate\Support\Facades\Schema::hasTable('permissions')) {
+            $this->fail('permissions table is required for profile.create-login authorization fixture');
+        }
+
+        $permission = \App\Models\Permission::query()->firstOrCreate(
+            ['name' => $name],
+            ['display_name' => $name]
+        );
+
+        if (! \Illuminate\Support\Facades\Schema::hasTable('permission_user')) {
+            $this->fail('permission_user table is required for profile.create-login authorization fixture');
+        }
+
+        \Illuminate\Support\Facades\DB::table('permission_user')->insertOrIgnore([
+            'permission_id' => $permission->id,
+            'user_id' => $user->id,
+            'user_type' => User::class,
+            'school_id' => $school?->id,
+        ]);
     }
 }
