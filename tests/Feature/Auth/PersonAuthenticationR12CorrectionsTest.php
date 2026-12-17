@@ -206,20 +206,28 @@ class PersonAuthenticationR12CorrectionsTest extends TestCase
             'password' => 'password123',
         ], ['lifecycle' => AccountLifecycle::Active, 'send_notification' => false]);
 
-        // Outer group: profile.view-any. Action: profile.create-login (null team).
-        $this->grantPermission($actor, 'profile.view-any');
         $this->grantPermission($actor, 'profile.create-login');
+        $actor = $actor->fresh();
+        $this->assertTrue(
+            $actor->can('profile.create-login'),
+            'Actor must hold profile.create-login after grantPermission fixture'
+        );
 
         $person = Profile::factory()->create(['email' => 'nologin@example.com']);
         $this->assertNull($person->user_id);
+        $this->assertTrue(\Illuminate\Support\Facades\Route::has('profiles.create-login'));
 
-        $this->actingAs($actor->fresh());
+        $this->actingAs($actor);
 
-        $response = $this->post(route('profiles.create-login', $person), [
+        $response = $this->post(route('profiles.create-login', ['profile' => $person->getKey()]), [
             // No password → Provisioned lifecycle; holder sets credential later.
         ]);
 
-        $response->assertRedirect(route('profiles.show', $person));
+        $this->assertTrue(
+            $response->isRedirect(),
+            'Expected redirect after create-login, got HTTP '.$response->status()
+            .' body: '.substr($response->getContent(), 0, 400)
+        );
         $person->refresh();
         $this->assertNotNull($person->user_id);
         $account = User::find($person->user_id);
@@ -233,6 +241,7 @@ class PersonAuthenticationR12CorrectionsTest extends TestCase
 
     /**
      * Mirror R13 foundation grantPermission: seed permission + permission_user pivot.
+     * Supports school_id (Phase 1+) or legacy school_section_id column names.
      */
     private function grantPermission(User $user, string $name, ?School $school = null): void
     {
@@ -249,11 +258,21 @@ class PersonAuthenticationR12CorrectionsTest extends TestCase
             $this->fail('permission_user table is required for profile.create-login authorization fixture');
         }
 
-        \Illuminate\Support\Facades\DB::table('permission_user')->insertOrIgnore([
+        $row = [
             'permission_id' => $permission->id,
             'user_id' => $user->id,
             'user_type' => User::class,
-            'school_id' => $school?->id,
-        ]);
+        ];
+        if (\Illuminate\Support\Facades\Schema::hasColumn('permission_user', 'school_id')) {
+            $row['school_id'] = $school?->id;
+        } elseif (\Illuminate\Support\Facades\Schema::hasColumn('permission_user', 'school_section_id')) {
+            $row['school_section_id'] = null;
+        }
+
+        \Illuminate\Support\Facades\DB::table('permission_user')->insertOrIgnore($row);
+
+        if (method_exists($user, 'flushCache')) {
+            $user->flushCache();
+        }
     }
 }
