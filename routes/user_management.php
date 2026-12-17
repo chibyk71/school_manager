@@ -47,6 +47,12 @@ Route::middleware(['auth', 'verified'])->group(function () {
             ->name('profiles.store');
     });
 
+    // Create-login: ProfilePolicy::createLogin only (permission profile.create-login or self).
+    // Not nested under permission:view-any. Do not use can:…,App\Models\Profile — Laratrust
+    // treats the class string as a team id and aborts with HTTP 404.
+    Route::post('/profiles/{profile}/create-login', [ProfileController::class, 'createLogin'])
+        ->name('profiles.create-login');
+
     Route::middleware('permission:profile.view-any,')->group(function () {
         Route::get('/profiles', [ProfileController::class, 'index'])
             ->name('profiles.index');
@@ -58,12 +64,6 @@ Route::middleware(['auth', 'verified'])->group(function () {
             ->name('profiles.update');
         Route::post('/profiles/{profile}/avatar', [ProfileController::class, 'uploadAvatar'])
             ->name('profiles.avatar');
-        // Permission-only gate (null team). Do NOT pass App\Models\Profile as the can:
-        // second argument — Laratrust treats that value as a team id and findOrFail()s it → HTTP 404.
-        // Instance authorization remains Gate::authorize('createLogin', $profile) in the controller.
-        Route::post('/profiles/{profile}/create-login', [ProfileController::class, 'createLogin'])
-            ->name('profiles.create-login')
-            ->middleware('permission:profile.create-login,');
         Route::post('/profiles/{profile}/reset-password', [ProfileController::class, 'resetPassword'])
             ->name('profiles.reset-password')
             ->middleware('can:profile.reset-password,App\Models\Profile');
