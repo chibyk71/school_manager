@@ -240,6 +240,58 @@ class PersonAuthenticationR12CorrectionsTest extends TestCase
     }
 
     /**
+     * Negative authorization: actor without profile.create-login must receive 403
+     * and must not provision an Authentication Account for another Person.
+     *
+     * Does not change ProfilePolicy — asserts the existing Gate::authorize('createLogin')
+     * boundary on the real profiles.create-login route.
+     */
+    public function test_profile_create_login_route_forbidden_without_permission(): void
+    {
+        $actorPerson = Profile::factory()->create();
+        $actor = app(UserAccountService::class)->createForPerson($actorPerson, [
+            'username' => 'actor_no_create_login',
+            'password' => 'password123',
+        ], ['lifecycle' => AccountLifecycle::Active, 'send_notification' => false]);
+
+        // Explicitly do NOT grant profile.create-login.
+        $actor = $actor->fresh();
+        $this->assertFalse(
+            $actor->can('profile.create-login'),
+            'Actor must not hold profile.create-login for this negative authorization case'
+        );
+
+        $person = Profile::factory()->create(['email' => 'still-nologin@example.com']);
+        $this->assertNull($person->user_id, 'Target Person must start with no linked User');
+        $usersBefore = User::query()->count();
+
+        $this->assertTrue(\Illuminate\Support\Facades\Route::has('profiles.create-login'));
+
+        $this->actingAs($actor);
+
+        $response = $this->post(route('profiles.create-login', ['profile' => $person->getKey()]), [
+            // Empty body; authorization must fail before provisioning.
+        ]);
+
+        $response->assertForbidden();
+
+        $person->refresh();
+        $this->assertNull(
+            $person->user_id,
+            'Profile must still have no linked User after unauthorized create-login'
+        );
+        $this->assertSame(
+            $usersBefore,
+            User::query()->count(),
+            'No Authentication Account may be created for the target Profile'
+        );
+        $this->assertDatabaseMissing('profiles', [
+            'id' => $person->id,
+            'user_id' => $actor->id,
+        ]);
+    }
+
+    /**
      * Mirror R13 foundation grantPermission: seed permission + permission_user pivot.
      * Supports school_id (Phase 1+) or legacy school_section_id column names.
      */
