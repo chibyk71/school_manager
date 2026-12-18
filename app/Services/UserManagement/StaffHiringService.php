@@ -129,6 +129,8 @@ class StaffHiringService
                     $lifecycle = 'active';
                 }
 
+                // Notify when a delivery address exists: Active → sign-in notice;
+                // Provisioned → activation link (even when no password was supplied).
                 $this->userAccountService->createForPerson(
                     person: $profile,
                     data: [
@@ -139,7 +141,7 @@ class StaffHiringService
                         'lifecycle' => $lifecycle,
                         'force_password_change' => $plainPassword !== null,
                         'auto_generate_username' => true,
-                        'send_notification' => $plainPassword !== null && $hasDelivery,
+                        'send_notification' => $hasDelivery,
                     ]
                 );
                 // Roles are assigned by the authorization domain, not account provisioning.

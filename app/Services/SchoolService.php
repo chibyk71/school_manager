@@ -356,7 +356,9 @@ class SchoolService
             $options = [
                 'force_password_change' => true,
                 'auto_generate_username' => empty($validated['username']),
-                'send_notification' => filled($plainPassword) && filled($person->email),
+                // Notify whenever a delivery address exists. Provisioned accounts
+                // receive an activation link; Active accounts receive a sign-in notice.
+                'send_notification' => filled($person->email),
             ];
             // Active only when usable credentials are supplied; otherwise Provisioned.
             if (filled($plainPassword)) {

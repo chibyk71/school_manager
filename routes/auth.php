@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Auth\{
+    AccountActivationController,
     AuthenticatedSessionController,
     ConfirmablePasswordController,
     EmailVerificationNotificationController,
@@ -53,6 +54,13 @@ Route::middleware('guest')->group(function () {
         ->name('password.reset');
     Route::post('reset-password', [NewPasswordController::class, 'store'])
         ->name('password.store');
+
+    // Provisional account activation (purpose-bound single-use credential)
+    Route::get('activate-account/{token}', [AccountActivationController::class, 'create'])
+        ->name('account.activate');
+    Route::post('activate-account', [AccountActivationController::class, 'store'])
+        ->middleware('throttle:8,30')
+        ->name('account.activate.store');
 });
 
 /*
