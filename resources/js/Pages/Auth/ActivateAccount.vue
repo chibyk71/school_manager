@@ -108,6 +108,13 @@ const submit = () => {
                             :loading="form.processing"
                             fluid
                         />
+
+                        <p class="text-sm text-center text-surface-500">
+                            Link expired?
+                            <a :href="route('account.activate.resend.form')" class="text-primary hover:underline">
+                                Request a new activation link
+                            </a>
+                        </p>
                     </form>
                 </template>
             </Card>

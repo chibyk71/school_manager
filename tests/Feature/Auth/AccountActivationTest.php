@@ -194,4 +194,194 @@ class AccountActivationTest extends TestCase
 
         $this->assertGuest();
     }
+
+    public function test_successful_provisioned_create_persists_account_and_credential_when_notifying(): void
+    {
+        // Credential issuance runs outside the notification try/catch. A successful
+        // create with send_notification therefore always leaves both the account and
+        // a usable credential, independent of later mail delivery outcome.
+        Notification::fake();
+
+        $person = Profile::factory()->create(['email' => 'persist@example.com']);
+        $account = $this->accounts->createForPerson(
+            $person,
+            ['username' => 'persist_user'],
+            ['lifecycle' => AccountLifecycle::Provisioned, 'send_notification' => true]
+        );
+
+        $this->assertDatabaseHas('users', ['id' => $account->id, 'lifecycle' => 'provisioned']);
+        $this->assertDatabaseCount('account_activation_credentials', 1);
+        $this->assertNotNull(
+            AccountActivationCredential::query()
+                ->where('user_id', $account->id)
+                ->whereNull('consumed_at')
+                ->whereNull('invalidated_at')
+                ->first()
+        );
+    }
+
+    public function test_credential_issuance_failure_rolls_back_account_creation(): void
+    {
+        Notification::fake();
+
+        $person = Profile::factory()->create(['email' => 'rollback@example.com']);
+
+        // Force issueActivationCredential to fail after user insert by making the
+        // credentials table unavailable mid-flight is heavy; instead stub the service
+        // method via a subclass binding for this test.
+        $failing = new class(app(UserAccountService::class)) extends UserAccountService {
+            public function __construct(private UserAccountService $inner) {}
+
+            public function issueActivationCredential(User $account, int $ttlMinutes = 72 * 60): string
+            {
+                throw new \RuntimeException('credential store unavailable');
+            }
+
+            public function createForPerson(Profile $person, array $data = [], array $options = []): User
+            {
+                // Delegate to real implementation but with this instance's issueActivationCredential.
+                // Simpler: call parent through composition by reusing production class with override.
+                return parent::createForPerson($person, $data, $options);
+            }
+        };
+
+        // Bind anonymous extension that only overrides issueActivationCredential.
+        $this->app->instance(UserAccountService::class, new class extends UserAccountService {
+            public function issueActivationCredential(User $account, int $ttlMinutes = 72 * 60): string
+            {
+                throw new \RuntimeException('credential store unavailable');
+            }
+        });
+
+        $service = app(UserAccountService::class);
+
+        try {
+            $service->createForPerson(
+                $person,
+                ['username' => 'rollback_user'],
+                ['lifecycle' => AccountLifecycle::Provisioned, 'send_notification' => true]
+            );
+            $this->fail('Expected credential issuance failure to propagate');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('credential store unavailable', $e->getMessage());
+        }
+
+        $this->assertDatabaseMissing('users', ['username' => 'rollback_user']);
+        $this->assertDatabaseCount('account_activation_credentials', 0);
+    }
+
+    public function test_http_resend_invalidates_previous_credential_and_is_non_enumerating(): void
+    {
+        Notification::fake();
+
+        $person = Profile::factory()->create(['email' => 'http-resend@example.com']);
+        $account = $this->accounts->createForPerson(
+            $person,
+            ['username' => 'http_resend_user'],
+            ['lifecycle' => AccountLifecycle::Provisioned, 'send_notification' => false]
+        );
+        $first = $this->accounts->issueActivationCredential($account);
+
+        $successMessage = 'If an activatable account exists for that username, a new activation link has been sent.';
+
+        $known = $this->from(route('account.activate.resend.form'))
+            ->post(route('account.activate.resend'), ['username' => 'http_resend_user']);
+        $known->assertRedirect(route('account.activate.resend.form'));
+        $known->assertSessionHas('status', $successMessage);
+
+        $this->assertNull($this->accounts->findUsableActivationCredential($first));
+        $this->assertSame(1, AccountActivationCredential::query()
+            ->where('user_id', $account->id)
+            ->whereNull('consumed_at')
+            ->whereNull('invalidated_at')
+            ->count());
+
+        $unknown = $this->from(route('account.activate.resend.form'))
+            ->post(route('account.activate.resend'), ['username' => 'no_such_user_xyz']);
+        $unknown->assertRedirect(route('account.activate.resend.form'));
+        $unknown->assertSessionHas('status', $successMessage);
+
+        // Active account: same generic response, no new credential.
+        $activePerson = Profile::factory()->create(['email' => 'already-active@example.com']);
+        $this->accounts->createForPerson(
+            $activePerson,
+            ['username' => 'already_active', 'password' => 'password123'],
+            ['lifecycle' => AccountLifecycle::Active, 'send_notification' => false]
+        );
+        $activeResponse = $this->from(route('account.activate.resend.form'))
+            ->post(route('account.activate.resend'), ['username' => 'already_active']);
+        $activeResponse->assertRedirect(route('account.activate.resend.form'));
+        $activeResponse->assertSessionHas('status', $successMessage);
+        $this->assertDatabaseCount('account_activation_credentials', 2); // only the provisioned user's rows
+    }
+
+    public function test_http_resend_no_email_account_does_not_enumerate(): void
+    {
+        Notification::fake();
+
+        $person = Profile::factory()->create(['email' => null]);
+        $this->accounts->createForPerson(
+            $person,
+            ['username' => 'no_email_user'],
+            ['lifecycle' => AccountLifecycle::Provisioned, 'send_notification' => false]
+        );
+
+        $response = $this->from(route('account.activate.resend.form'))
+            ->post(route('account.activate.resend'), ['username' => 'no_email_user']);
+
+        $response->assertRedirect(route('account.activate.resend.form'));
+        $response->assertSessionHas(
+            'status',
+            'If an activatable account exists for that username, a new activation link has been sent.'
+        );
+        $this->assertDatabaseCount('account_activation_credentials', 0);
+    }
+
+    public function test_http_resend_is_rate_limited(): void
+    {
+        Notification::fake();
+
+        $person = Profile::factory()->create(['email' => 'throttle@example.com']);
+        $this->accounts->createForPerson(
+            $person,
+            ['username' => 'throttle_user'],
+            ['lifecycle' => AccountLifecycle::Provisioned, 'send_notification' => false]
+        );
+
+        for ($i = 0; $i < 5; $i++) {
+            $this->post(route('account.activate.resend'), ['username' => 'throttle_user'])
+                ->assertRedirect();
+        }
+
+        $this->post(route('account.activate.resend'), ['username' => 'throttle_user'])
+            ->assertSessionHasErrors('username');
+    }
+
+    public function test_concurrent_issuance_leaves_only_latest_credential_usable(): void
+    {
+        $person = Profile::factory()->create(['email' => 'concurrent@example.com']);
+        $account = $this->accounts->createForPerson(
+            $person,
+            ['username' => 'concurrent_user'],
+            ['lifecycle' => AccountLifecycle::Provisioned, 'send_notification' => false]
+        );
+
+        $tokens = [];
+        for ($i = 0; $i < 3; $i++) {
+            $tokens[] = $this->accounts->issueActivationCredential($account->fresh());
+        }
+
+        // Only the last token is usable; prior ones are invalidated.
+        $this->assertNull($this->accounts->findUsableActivationCredential($tokens[0]));
+        $this->assertNull($this->accounts->findUsableActivationCredential($tokens[1]));
+        $this->assertNotNull($this->accounts->findUsableActivationCredential($tokens[2]));
+
+        $usableCount = AccountActivationCredential::query()
+            ->where('user_id', $account->id)
+            ->whereNull('consumed_at')
+            ->whereNull('invalidated_at')
+            ->where('expires_at', '>', now())
+            ->count();
+        $this->assertSame(1, $usableCount);
+    }
 }

@@ -56,6 +56,12 @@ Route::middleware('guest')->group(function () {
         ->name('password.store');
 
     // Provisional account activation (purpose-bound single-use credential)
+    // Static "resend" routes must be registered before the {token} parameter route.
+    Route::get('activate-account/resend', [AccountActivationController::class, 'resendForm'])
+        ->name('account.activate.resend.form');
+    Route::post('activate-account/resend', [AccountActivationController::class, 'resend'])
+        ->middleware('throttle:30,1')
+        ->name('account.activate.resend');
     Route::get('activate-account/{token}', [AccountActivationController::class, 'create'])
         ->name('account.activate');
     Route::post('activate-account', [AccountActivationController::class, 'store'])
