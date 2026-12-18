@@ -2,24 +2,32 @@
 import TextInput from '@/Components/forms/textInput.vue';
 import GuestLayout from '@/Layouts/GuestLayout.vue';
 import { Head, Link, useForm } from '@inertiajs/vue3';
-import { Button, Card, Checkbox, IconField, Image, InputIcon, InputText, Message, Password, Toast } from 'primevue';
-import { ref, watch } from 'vue';
+import { Button, Card, Checkbox, IconField, Image, InputIcon, InputText, Message, Password, Select, Toast } from 'primevue';
+import { ref } from 'vue';
 import { useToast } from 'primevue/usetoast';
 
-defineProps<{
+const props = defineProps<{
     canResetPassword?: boolean;
     canRegister?: boolean;
     status?: string;
     school_id?: number | null;
+    /** Schools for offline recovery identification (name shown; id submitted). */
+    schools?: Array<{ id: string; name: string }>;
 }>();
 
 const toast = useToast();
-const loginType = ref<'email' | 'enrollment_id'>('email'); // Auto-detect login type
+// Identifier: username, email, or phone
 const form = useForm({
     login: 'admin@demo.academy',
     password: '',
     remember: false,
     school_id: null, // Include if needed for multi-tenant
+});
+
+const showOfflineRecovery = ref(false);
+const offlineForm = useForm({
+    login: '',
+    school_id: null as string | null,
 });
 
 const submit = () => {
@@ -40,10 +48,20 @@ const submit = () => {
     });
 };
 
-// Auto-detect login type (email vs enrollment_id)
-watch(() => form.login, (value) => {
-    loginType.value = value.includes('@') ? 'email' : 'enrollment_id';
-});
+const submitOfflineRecovery = () => {
+    offlineForm.post(route('password.offline.initiate'), {
+        preserveScroll: true,
+        onSuccess: () => {
+            toast.add({
+                severity: 'success',
+                summary: 'Request submitted',
+                detail: 'If eligible, your school can approve identity-verified recovery.',
+                life: 6000,
+            });
+        },
+    });
+};
+
 </script>
 
 <template>
@@ -82,9 +100,9 @@ watch(() => form.login, (value) => {
                         <span class="span-or">Or continue with</span>
                     </div>
                     <div class="mb-2">
-                        <TextInput :label="loginType === 'email' ? 'Email Address' : 'Enrollment ID'" icon="pi pi-envelope" :error="form.errors.login">
+                        <TextInput :label="'Username, email, or phone'" icon="pi pi-envelope" :error="form.errors.login">
                             <template #input="{ invalid }">
-                                <InputText :id="`login-input`" :invalid="invalid" v-model="form.login" required autofocus :type="loginType === 'email' ? 'email' : 'text'" fluid />
+                                <InputText :id="`login-input`" :invalid="invalid" v-model="form.login" required autofocus :type="'text'" fluid />
                             </template>
                         </TextInput>
                         <TextInput label="Password" icon="pi pi-lock" :error="form.errors.password">
@@ -105,8 +123,36 @@ watch(() => form.login, (value) => {
                     <div class="mb-4">
                         <Button type="submit" :loading="form.processing" label="Sign In" severity="primary" fluid icon="pi pi-sign-in" />
                     </div>
-                    <div class="text-center text-sm" v-if="canRegister">
+                    <div class="text-center text-sm" v-if="false && canRegister">
                         <p class="font-normal text-gray-600 dark:text-gray-400 mb-0">Don't have an account? <Link :href="route('register')" class="hover-a text-primary">Create Account</Link></p>
+                    </div>
+                    <div class="mt-4 border-t pt-4 text-center text-sm">
+                        <button type="button" class="text-primary hover:underline" @click="showOfflineRecovery = !showOfflineRecovery">
+                            Offline identity recovery
+                        </button>
+                        <div v-if="showOfflineRecovery" class="mt-3 space-y-2 text-left">
+                            <p class="text-color-secondary text-xs">
+                                Request identity-verified recovery for your school. You must complete redemption from this browser after approval.
+                            </p>
+                            <InputText v-model="offlineForm.login" placeholder="Username or email" fluid class="mb-2" />
+                            <Select
+                                v-model="offlineForm.school_id"
+                                :options="props.schools ?? []"
+                                optionLabel="name"
+                                optionValue="id"
+                                placeholder="Select your school"
+                                filter
+                                showClear
+                                fluid
+                                class="mb-2 w-full"
+                            />
+                            <Message v-if="offlineForm.errors.login" severity="error">{{ offlineForm.errors.login }}</Message>
+                            <Message v-if="offlineForm.errors.school_id" severity="error">{{ offlineForm.errors.school_id }}</Message>
+                            <Button type="button" label="Request recovery" size="small" :loading="offlineForm.processing" fluid @click="submitOfflineRecovery" />
+                            <Link :href="route('password.offline.redeem.form')" class="block text-xs text-primary hover:underline">
+                                Already approved? Complete recovery
+                            </Link>
+                        </div>
                     </div>
                 </template>
             </Card>

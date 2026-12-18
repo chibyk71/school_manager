@@ -9,6 +9,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\Rules\Password;
+use App\Services\Auth\SessionRevocationService;
 use Illuminate\Validation\ValidationException;
 use Spatie\Activitylog\Traits\LogsActivity;
 
@@ -39,19 +40,12 @@ class PasswordController extends Controller
                 throw new \Exception('Unauthenticated user.');
             }
 
-            // Check school context
-            $school = GetSchoolModel();
-            if (!$school || $user->school_id !== $school->id) {
-                throw new \Exception('Invalid school context.');
-            }
-
-            // Check permission to update password
-            permitted('update-password', $request->expectsJson());
-
-            // Check if password change is allowed
-            $authSettings = getMergedSettings('authentication', $school);
-            if (!($authSettings['allow_password_change'] ?? true)) {
-                Log::info("Password change disabled for user {$user->id} in school {$school->id} as per settings.");
+            // School context is optional for password update (account is tenant-level).
+            $school = function_exists('GetSchoolModel') ? GetSchoolModel() : null;
+            $authSettings = function_exists('getMergedSettings')
+                ? getMergedSettings('authentication', $school)
+                : [];
+            if (! ($authSettings['allow_password_change'] ?? true)) {
                 throw new \Exception('Password change is not allowed.');
             }
 
@@ -82,30 +76,54 @@ class PasswordController extends Controller
             $validated = $request->validate([
                 'current_password' => ['required', 'current_password'],
                 'password' => ['required', 'confirmed', $passwordRules],
-                'school_id' => ['required', 'exists:schools,id'],
+                // school_id not required for account password update
             ]);
 
             // Update password
             $user->update([
-                'password' => Hash::make($validated['password']),
-                'must_change_password'=> false,
+                'password' => $validated['password'],
+                'force_password_change' => false,
             ]);
 
             // Log activity
             activity()
                 ->performedOn($user)
                 ->causedBy($user)
-                ->withProperties(['school_id' => $school->id])
+                ->withProperties(['school_id' => $school?->id])
                 ->log('Password updated successfully');
+
+            // Voluntary change: keep current session; revoke other sessions/tokens.
+            $revocationOutcome = app(SessionRevocationService::class)->revokeOtherSessionsAndTokens(
+                $user,
+                $request->session()->getId(),
+                $request
+            );
+            activity()
+                ->performedOn($user)
+                ->causedBy($user)
+                ->withProperties([
+                    'school_id' => $school?->id,
+                    'revocation_outcome' => $revocationOutcome['outcome'],
+                    'revocation_details' => $revocationOutcome['details'],
+                ])
+                ->log('Password-update session revocation outcome');
 
             // Clear rate limiter
             $this->clearAttempts($throttleKey);
 
-            if ($request->expectsJson()) {
-                return response()->json(['message' => 'Password updated successfully.'], 200);
+            $status = 'Password updated successfully.';
+            if ($revocationOutcome['outcome'] !== SessionRevocationService::OUTCOME_COMPLETE) {
+                $status .= ' Other device sessions may still be active; sign out elsewhere if needed.';
             }
 
-            return redirect()->back()->with('status', 'Password updated successfully.');
+            if ($request->expectsJson()) {
+                return response()->json([
+                    'message' => $status,
+                    'revocation_outcome' => $revocationOutcome['outcome'],
+                ], 200);
+            }
+
+            return redirect()->back()->with('status', $status);
         } catch (ValidationException $e) {
             Log::warning("Password update validation failed for user ID {$user?->id}: {$e->getMessage()}");
             $this->incrementAttempts($throttleKey);

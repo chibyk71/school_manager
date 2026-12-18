@@ -7,7 +7,6 @@ use App\Http\Controllers\GradeController;
 use App\Http\Controllers\Settings\Academic\AcademicSessionController;
 use App\Http\Controllers\Settings\Academic\AcademicSessionSettingsController;
 use App\Http\Controllers\Settings\Academic\AttendanceRulesController;
-use App\Http\Controllers\Settings\Academic\GradingScalesController;
 use App\Http\Controllers\Settings\Academic\SessionActivationController;
 use App\Http\Controllers\Settings\Academic\SubjectController;
 use App\Http\Controllers\Settings\Academic\TermClosureController;
@@ -16,7 +15,6 @@ use App\Http\Controllers\Settings\Advanced\BackupRestoreController;
 use App\Http\Controllers\Settings\Advanced\IpBanController;
 use App\Http\Controllers\Settings\Advanced\MaintenanceSettingsController;
 use App\Http\Controllers\Settings\Advanced\StorageSettingsController;
-use App\Http\Controllers\Settings\Storage\StorageProviderController;
 use App\Http\Controllers\Settings\Communication\EmailSettingsController;
 use App\Http\Controllers\Settings\Communication\EmailTemplatesController;
 use App\Http\Controllers\Settings\Communication\OtpSettingsController;
@@ -29,7 +27,9 @@ use App\Http\Controllers\Settings\General\ApiKeysController;
 use App\Http\Controllers\Settings\General\ConnectedAppsController;
 use App\Http\Controllers\Settings\General\NotificationsSettingsController;
 use App\Http\Controllers\Settings\General\SecuritySettingsController;
+use App\Http\Controllers\Settings\School\RolesController;
 use App\Http\Controllers\Settings\SchoolSectionController;
+use App\Http\Controllers\Settings\Storage\StorageProviderController;
 use App\Http\Controllers\Settings\System\CustomFieldsController;
 use App\Http\Controllers\Settings\System\GdprSettingsController;
 use App\Http\Controllers\Settings\System\InvoiceSettingsController;
@@ -40,7 +40,6 @@ use App\Http\Controllers\Settings\Website\PrefixesSettingsController;
 use App\Http\Controllers\Settings\Website\SocialAuthSettingsController;
 use App\Http\Controllers\Settings\Website\ThemesSettingsController;
 use App\Http\Controllers\Settings\Website\WebTranslationsController;
-use App\Http\Controllers\Settings\School\RolesController;
 use Illuminate\Support\Facades\Route;
 
 // ===================================================================
@@ -64,7 +63,7 @@ Route::prefix('admin')->middleware(['auth'])->group(function () {
 // ===================================================================
 // Settings → Website & Branding
 // ===================================================================
-Route::prefix('settings/website')->name('settings.website.')->group(function () {
+Route::prefix('settings/website')->name('settings.website.')->middleware(['auth'])->group(function () {
     Route::get('company', [CompanySettingsController::class, 'index'])->name('company');
     Route::post('company', [CompanySettingsController::class, 'store'])->name('company.store');
 
@@ -87,11 +86,11 @@ Route::prefix('settings/website')->name('settings.website.')->group(function () 
 // ===================================================================
 // Settings → General
 // ===================================================================
-Route::prefix('settings/general')->name('settings.general.')->group(function () {
+Route::prefix('settings/general')->name('settings.general.')->middleware(['auth'])->group(function () {
     Route::get('profile', function (string $school) {
         $school = GetSchoolModel()?->id ?? $school;
 
-        if (!$school) {
+        if (! $school) {
             abort(404);
         }
         redirect()->route('schools.edit', ['school' => $school]);
@@ -114,7 +113,7 @@ Route::prefix('settings/general')->name('settings.general.')->group(function () 
 // ===================================================================
 // Settings → Financial
 // ===================================================================
-Route::prefix('settings/financial')->name('settings.financial.')->group(function () {
+Route::prefix('settings/financial')->name('settings.financial.')->middleware(['auth'])->group(function () {
     Route::get('gateways', [PaymentGatewaysController::class, 'index'])->name('gateways');
     Route::post('gateways', [PaymentGatewaysController::class, 'store'])->name('gateways.store');
 
@@ -135,7 +134,7 @@ Route::prefix('settings/financial')->name('settings.financial.')->group(function
 // ===================================================================
 // Settings → Academic
 // ===================================================================
-Route::prefix('settings/academic')->name('settings.academic.')->group(function () {
+Route::prefix('settings/academic')->name('settings.academic.')->middleware(['auth'])->group(function () {
     Route::get('/session/rules', [AcademicSessionSettingsController::class, 'index'])->name('session.rules');
     Route::post('/session/rules', [AcademicSessionSettingsController::class, 'store'])->name('session.rules');
 
@@ -210,7 +209,7 @@ Route::prefix('settings/academic')->name('settings.academic.')->group(function (
 // ===================================================================
 // Settings → App & Customization
 // ===================================================================
-Route::prefix('settings/system')->name('settings.system.')->group(function () {
+Route::prefix('settings/system')->name('settings.system.')->middleware(['auth'])->group(function () {
     Route::get('invoice', [InvoiceSettingsController::class, 'index'])->name('invoice');
     Route::post('invoice', [InvoiceSettingsController::class, 'store'])->name('invoice.store');
 
@@ -248,7 +247,7 @@ Route::prefix('settings/system')->name('settings.system.')->group(function () {
 // ===================================================================
 // Settings → Communication
 // ===================================================================
-Route::prefix('settings/communication')->name('settings.communication.')->group(function () {
+Route::prefix('settings/communication')->name('settings.communication.')->middleware(['auth'])->group(function () {
     Route::get('email', [EmailSettingsController::class, 'index'])->name('email');
     Route::post('email', [EmailSettingsController::class, 'store'])->name('email.store');
     Route::get('email-templates', [EmailTemplatesController::class, 'index'])->name('email_templates');
@@ -262,7 +261,7 @@ Route::prefix('settings/communication')->name('settings.communication.')->group(
 // ===================================================================
 // Settings → Advanced
 // ===================================================================
-Route::prefix('settings/advanced')->name('settings.advanced.')->group(function () {
+Route::prefix('settings/advanced')->name('settings.advanced.')->middleware(['auth'])->group(function () {
     Route::get('storage', [StorageSettingsController::class, 'index'])->name('storage');
     Route::post('storage', [StorageSettingsController::class, 'store'])->name('storage.store');
     Route::get('maintenance', [MaintenanceSettingsController::class, 'index'])->name('maintenance');
@@ -285,4 +284,4 @@ Route::prefix('settings/storage-providers')->name('settings.storage-providers.')
 });
 
 // Dynamic Enum Phase 4 administration routes
-require __DIR__ . '/dynamic_enums.php';
+require __DIR__.'/dynamic_enums.php';

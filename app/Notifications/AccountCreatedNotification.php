@@ -4,53 +4,46 @@ namespace App\Notifications;
 
 use App\Models\User;
 use Illuminate\Bus\Queueable;
-use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
+/**
+ * Account-created notice. Never includes plaintext credentials.
+ *
+ * Provisioned accounts receive a one-time activation link (set password).
+ * Active accounts receive a sign-in notice only.
+ * Activation does not imply contact verification.
+ */
 class AccountCreatedNotification extends Notification
 {
     use Queueable;
 
-    /**
-     * Create a new notification instance.
-     */
-    public function __construct(User $user)
-    {
-        $this->user = $user;
-        // TODO : add more details if needed
-    }
+    public function __construct(
+        public User $user,
+        public ?string $activationUrl = null,
+    ) {}
 
-    /**
-     * Get the notification's delivery channels.
-     *
-     * @return array<int, string>
-     */
     public function via(object $notifiable): array
     {
         return ['mail'];
     }
 
-    /**
-     * Get the mail representation of the notification.
-     */
     public function toMail(object $notifiable): MailMessage
     {
-        return (new MailMessage)
-                    ->line('The introduction to the notification.')
-                    ->action('Notification Action', url('/'))
-                    ->line('Thank you for using our application!');
-    }
+        $mail = (new MailMessage)
+            ->subject('Your school manager account')
+            ->line('An authentication account was created for you.')
+            ->line('Username: '.$this->user->username);
 
-    /**
-     * Get the array representation of the notification.
-     *
-     * @return array<string, mixed>
-     */
-    public function toArray(object $notifiable): array
-    {
-        return [
-            //
-        ];
+        if ($this->activationUrl !== null) {
+            $mail->line('Your account is not yet active. Use the button below to choose a password and activate it.')
+                ->line('This link is single-use and will expire.')
+                ->action('Activate account', $this->activationUrl);
+        } else {
+            $mail->line('If a first sign-in password change is required, you will be guided after authenticating.')
+                ->action('Sign in', url('/login'));
+        }
+
+        return $mail;
     }
 }
