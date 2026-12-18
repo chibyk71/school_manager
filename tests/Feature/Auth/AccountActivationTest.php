@@ -23,6 +23,9 @@ class AccountActivationTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        // Inertia guest pages pull app.blade.php / Vite; CI and local test runs
+        // often lack public/build/manifest.json. Match other Auth HTTP tests.
+        $this->withoutVite();
         $this->accounts = app(UserAccountService::class);
     }
 
@@ -229,8 +232,9 @@ class AccountActivationTest extends TestCase
         // Force issueActivationCredential to fail after user insert by making the
         // credentials table unavailable mid-flight is heavy; instead stub the service
         // method via a subclass binding for this test.
-        $failing = new class(app(UserAccountService::class)) extends UserAccountService {
-            public function __construct(private UserAccountService $inner) {}
+        $failing = new class (app(UserAccountService::class)) extends UserAccountService {
+            public function __construct(private UserAccountService $inner)
+            {}
 
             public function issueActivationCredential(User $account, int $ttlMinutes = 72 * 60): string
             {
