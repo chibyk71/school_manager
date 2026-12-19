@@ -168,56 +168,6 @@ class UserAccountService
     }
 
     /**
-     * Domain-only activation: Provisioned → Active with a password, without a credential.
-     *
-     * Not part of the guest HTTP activation workflow. Guest/user-facing activation must
-     * use activateWithCredential() so a purpose-bound single-use credential is consumed.
-     * Retained for trusted domain callers and foundation lifecycle tests only.
-     *
-     * @param  User  $account  Must currently be Provisioned (Active is idempotent).
-     * @param  string  $password  Plain credential; minimum 8 characters.
-     * @return User Locked-and-refreshed account after transition.
-     *
-     * Side effects: password hash updated; lifecycle → Active; AuthenticationAccountActivated event.
-     * Does not assign roles, school membership, or force_password_change.
-     *
-     * @throws ValidationException
-     */
-    public function activate(User $account, string $password): User
-    {
-        if (strlen($password) < 8) {
-            throw ValidationException::withMessages([
-                'password' => 'Password must be at least 8 characters.',
-            ]);
-        }
-
-        return DB::transaction(function () use ($account, $password) {
-            /** @var User $locked */
-            $locked = User::query()->whereKey($account->id)->lockForUpdate()->firstOrFail();
-
-            if ($locked->lifecycle === AccountLifecycle::Active) {
-                // Idempotent: already active — do not re-dispatch activation event.
-                return $locked;
-            }
-
-            if ($locked->lifecycle !== AccountLifecycle::Provisioned) {
-                throw ValidationException::withMessages([
-                    'lifecycle' => 'Only provisioned accounts can be activated.',
-                ]);
-            }
-
-            $locked->forceFill([
-                'password' => $password,
-                'lifecycle' => AccountLifecycle::Active->value,
-            ])->save();
-
-            event(new AuthenticationAccountActivated($locked));
-
-            return $locked->refresh();
-        });
-    }
-
-    /**
      * Issue a purpose-bound, single-use activation credential for a Provisioned account.
      *
      * Serializes on the User row: lock → recheck Provisioned → invalidate prior unused

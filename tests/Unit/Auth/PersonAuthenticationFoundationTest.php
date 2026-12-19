@@ -131,14 +131,16 @@ class PersonAuthenticationFoundationTest extends TestCase
         ], ['lifecycle' => 'active']);
     }
 
-    public function test_activate_transitions_provisioned_to_active(): void
+    public function test_activate_with_credential_transitions_provisioned_to_active(): void
     {
-        $person = Profile::factory()->create();
+        $person = Profile::factory()->create(['email' => 'to-activate@example.com']);
         $account = $this->accounts->createForPerson($person, [
             'username' => 'to_activate',
-        ], ['lifecycle' => 'provisioned']);
+        ], ['lifecycle' => 'provisioned', 'send_notification' => false]);
 
-        $activated = $this->accounts->activate($account, 'password123');
+        $raw = $this->accounts->issueActivationCredential($account);
+        $activated = $this->accounts->activateWithCredential($raw, 'password123');
+
         $this->assertTrue($activated->isActiveLifecycle());
         $this->assertTrue(Hash::check('password123', $activated->password));
     }

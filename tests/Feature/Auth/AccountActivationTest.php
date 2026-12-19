@@ -223,6 +223,74 @@ class AccountActivationTest extends TestCase
         );
     }
 
+    public function test_notification_delivery_failure_does_not_roll_back_account_or_credential(): void
+    {
+        // Force the delivery boundary used by createForPerson (Notification::route()->notify)
+        // to throw. Account creation and credential issuance must still commit; the
+        // service must swallow the delivery exception without logging secrets.
+        $warnings = [];
+        Event::listen(MessageLogged::class, function (MessageLogged $event) use (&$warnings): void {
+            if ($event->level === 'warning') {
+                $warnings[] = $event;
+            }
+        });
+
+        $throwingNotifiable = new class
+        {
+            public function notify(mixed $notification): void
+            {
+                throw new \RuntimeException('mailer down');
+            }
+        };
+
+        Notification::shouldReceive('route')
+            ->once()
+            ->with('mail', 'delivery-fail@example.com')
+            ->andReturn($throwingNotifiable);
+
+        $person = Profile::factory()->create(['email' => 'delivery-fail@example.com']);
+
+        $account = $this->accounts->createForPerson(
+            $person,
+            ['username' => 'delivery_fail_user'],
+            ['lifecycle' => AccountLifecycle::Provisioned, 'send_notification' => true]
+        );
+
+        $this->assertDatabaseHas('users', [
+            'id' => $account->id,
+            'username' => 'delivery_fail_user',
+            'lifecycle' => AccountLifecycle::Provisioned->value,
+        ]);
+
+        $credential = AccountActivationCredential::query()
+            ->where('user_id', $account->id)
+            ->first();
+
+        $this->assertNotNull($credential);
+        $this->assertNull($credential->consumed_at);
+        $this->assertNull($credential->invalidated_at);
+        $this->assertTrue($credential->expires_at->isFuture());
+        $this->assertTrue($credential->isUsable());
+
+        $this->assertNotEmpty($warnings, 'Expected a warning log for notification delivery failure');
+        $matched = false;
+        foreach ($warnings as $event) {
+            $message = (string) $event->message;
+            $context = $event->context ?? [];
+            $serialized = $message.' '.json_encode($context);
+
+            $this->assertStringNotContainsString('/activate-account/', $serialized);
+            $this->assertStringNotContainsString('delivery_fail_user', $serialized);
+
+            if (str_contains($message, 'Account created notification failed')) {
+                $matched = true;
+                $this->assertSame(\RuntimeException::class, $context['exception'] ?? null);
+                $this->assertSame($account->id, $context['user_id'] ?? null);
+            }
+        }
+        $this->assertTrue($matched, 'Expected Account created notification failed warning with exception class only');
+    }
+
     public function test_credential_issuance_failure_rolls_back_account_creation(): void
     {
         Notification::fake();
