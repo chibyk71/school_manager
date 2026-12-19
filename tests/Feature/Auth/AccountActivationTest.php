@@ -9,6 +9,8 @@ use App\Models\User;
 use App\Notifications\AccountCreatedNotification;
 use App\Services\UserManagement\UserAccountService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Log\Events\MessageLogged;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Notification;
 use Illuminate\Validation\ValidationException;
