@@ -8,6 +8,7 @@ use App\Models\Profile;
 use App\Models\User;
 use App\Notifications\AccountCreatedNotification;
 use App\Services\UserManagement\UserAccountService;
+use Illuminate\Contracts\Notifications\Dispatcher;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Support\Facades\Event;
@@ -227,9 +228,10 @@ class AccountActivationTest extends TestCase
 
     public function test_notification_delivery_failure_does_not_roll_back_account_or_credential(): void
     {
-        // Force the delivery boundary used by createForPerson (Notification::route()->notify)
-        // to throw. Account creation and credential issuance must still commit; the
-        // service must swallow the delivery exception without logging secrets.
+        // Force a real delivery-path failure: AnonymousNotifiable::notify() resolves
+        // the notification Dispatcher. Replace it so send() throws. createForPerson
+        // must keep the Provisioned account and usable credential and only log
+        // user_id + exception class (never token/URL).
         $warnings = [];
         Event::listen(MessageLogged::class, function (MessageLogged $event) use (&$warnings): void {
             if ($event->level === 'warning') {
@@ -237,18 +239,18 @@ class AccountActivationTest extends TestCase
             }
         });
 
-        $throwingNotifiable = new class
+        $this->app->instance(Dispatcher::class, new class implements Dispatcher
         {
-            public function notify(mixed $notification): void
+            public function send(mixed $notifiables, mixed $notification): void
             {
                 throw new \RuntimeException('mailer down');
             }
-        };
 
-        Notification::shouldReceive('route')
-            ->once()
-            ->with('mail', 'delivery-fail@example.com')
-            ->andReturn($throwingNotifiable);
+            public function sendNow(mixed $notifiables, mixed $notification, ?array $channels = null): void
+            {
+                throw new \RuntimeException('mailer down');
+            }
+        });
 
         $person = Profile::factory()->create(['email' => 'delivery-fail@example.com']);
 
