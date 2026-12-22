@@ -31,7 +31,10 @@ class EnsureCurrentSession
         'email',
         'verify-email',
         'confirm-password',
+        // Legacy Breeze-style path (if present)
         'two-factor',
+        // Actual MFA routes: /2fa/challenge, /2fa/verify, /2fa/enable, …
+        '2fa',
         'schools',
         'settings/academic-sessions',
         'settings/session',
