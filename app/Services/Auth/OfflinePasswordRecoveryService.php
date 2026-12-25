@@ -24,6 +24,9 @@ use Illuminate\Validation\ValidationException;
  * on SQLite/pgsql + transactional lockForUpdate. Unique collisions are handled
  * narrowly; unrelated DB failures are rethrown.
  *
+ * Final expiry: pending|approved rows with null or past expires_at are expired
+ * before approve, reject, or redeem may proceed.
+ *
  * Dual approval: DISABLED until Authorization defines privileged accounts.
  */
 class OfflinePasswordRecoveryService
@@ -71,7 +74,15 @@ class OfflinePasswordRecoveryService
                     ->first();
 
                 if ($existing) {
-                    return ['message' => $message, 'request_id' => $existing->id, 'initiator_token_plain' => null];
+                    $this->expireIfNeeded($existing);
+                    $existing->refresh();
+
+                    if (in_array($existing->status, [
+                        PasswordRecoveryRequest::STATUS_PENDING,
+                        PasswordRecoveryRequest::STATUS_APPROVED,
+                    ], true)) {
+                        return ['message' => $message, 'request_id' => $existing->id, 'initiator_token_plain' => null];
+                    }
                 }
 
                 $plain = Str::random(64);
@@ -98,6 +109,8 @@ class OfflinePasswordRecoveryService
                     'user_id' => $account->id,
                     'school_id' => $school->id,
                 ]);
+
+                $this->expireStaleRequests($account->id, $school->id);
 
                 $existing = PasswordRecoveryRequest::query()
                     ->where('user_id', $account->id)
@@ -160,6 +173,13 @@ class OfflinePasswordRecoveryService
             $locked->expires_at = now()->addHours(self::APPROVED_TTL_HOURS);
             $locked->save();
 
+            Log::info('Offline recovery approved', [
+                'request_id' => $locked->id,
+                'user_id' => $locked->user_id,
+                'school_id' => $locked->school_id,
+                'approver_id' => $approver->id,
+            ]);
+
             return ['request' => $locked->fresh(), 'fully_approved' => true];
         });
     }
@@ -168,6 +188,12 @@ class OfflinePasswordRecoveryService
     {
         return DB::transaction(function () use ($request, $rejector, $reason) {
             $locked = PasswordRecoveryRequest::query()->whereKey($request->id)->lockForUpdate()->firstOrFail();
+            $this->expireIfNeeded($locked);
+            $locked->refresh();
+
+            if ($locked->status === PasswordRecoveryRequest::STATUS_EXPIRED) {
+                throw ValidationException::withMessages(['request' => 'This recovery request has expired.']);
+            }
             if (! $locked->isPending() && ! $locked->isApproved()) {
                 throw ValidationException::withMessages(['request' => 'This recovery request cannot be rejected.']);
             }
@@ -179,6 +205,13 @@ class OfflinePasswordRecoveryService
             $locked->rejected_at = now();
             $locked->rejection_reason = $reason;
             $locked->save();
+
+            Log::info('Offline recovery rejected', [
+                'request_id' => $locked->id,
+                'user_id' => $locked->user_id,
+                'school_id' => $locked->school_id,
+                'rejector_id' => $rejector->id,
+            ]);
 
             return $locked->fresh();
         });
@@ -263,7 +296,10 @@ class OfflinePasswordRecoveryService
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            // Concurrent redeem or prior consumption.
+            $this->expireIfNeeded($match);
+            $match->refresh();
+
+            // Concurrent redeem, prior consumption, or final expiry after phase 1.
             if ($match->status !== PasswordRecoveryRequest::STATUS_APPROVED
                 || ! $match->initiator_token_hash
             ) {
@@ -288,6 +324,7 @@ class OfflinePasswordRecoveryService
             Log::info('Offline recovery redeemed', [
                 'request_id' => $match->id,
                 'user_id' => $user->id,
+                'school_id' => $match->school_id,
                 'revocation' => $prepared['outcome']['outcome'] ?? null,
             ]);
 
@@ -302,8 +339,10 @@ class OfflinePasswordRecoveryService
                 PasswordRecoveryRequest::STATUS_PENDING,
                 PasswordRecoveryRequest::STATUS_APPROVED,
             ])
-            ->whereNotNull('expires_at')
-            ->where('expires_at', '<=', now());
+            ->where(function ($inner) {
+                $inner->whereNull('expires_at')
+                    ->orWhere('expires_at', '<=', now());
+            });
 
         if ($userId) {
             $q->where('user_id', $userId);
@@ -315,17 +354,25 @@ class OfflinePasswordRecoveryService
         return $q->update(['status' => PasswordRecoveryRequest::STATUS_EXPIRED]);
     }
 
+    /**
+     * Final expiry: active rows with a missing or past expires_at become expired.
+     */
     protected function expireIfNeeded(PasswordRecoveryRequest $request): void
     {
-        if ($request->expires_at && $request->expires_at->isPast()
-            && in_array($request->status, [
-                PasswordRecoveryRequest::STATUS_PENDING,
-                PasswordRecoveryRequest::STATUS_APPROVED,
-            ], true)
-        ) {
-            $request->status = PasswordRecoveryRequest::STATUS_EXPIRED;
-            $request->save();
+        if (! in_array($request->status, [
+            PasswordRecoveryRequest::STATUS_PENDING,
+            PasswordRecoveryRequest::STATUS_APPROVED,
+        ], true)) {
+            return;
         }
+
+        $expired = $request->expires_at === null || $request->expires_at->isPast();
+        if (! $expired) {
+            return;
+        }
+
+        $request->status = PasswordRecoveryRequest::STATUS_EXPIRED;
+        $request->save();
     }
 
     protected function isActiveUniquenessViolation(QueryException $e): bool
@@ -334,19 +381,23 @@ class OfflinePasswordRecoveryService
         $driverCode = (int) ($e->errorInfo[1] ?? 0);
         $msg = strtolower($e->getMessage());
 
+        // Prefer the named active uniqueness index; fall back to generic duplicate
+        // only when the message clearly names this table.
+        $namesActiveIndex = str_contains($msg, 'password_recovery_requests_active_unique')
+            || str_contains($msg, 'active_unique');
+        $namesThisTable = str_contains($msg, 'password_recovery_requests');
+
         // MySQL/MariaDB duplicate key
         if ($driverCode === 1062 || $sqlState === '23000') {
-            return str_contains($msg, 'password_recovery_requests_active_unique')
-                || str_contains($msg, 'active_unique')
-                || str_contains($msg, 'duplicate');
+            return $namesActiveIndex || ($namesThisTable && str_contains($msg, 'duplicate'));
         }
         // PostgreSQL unique_violation
         if ($sqlState === '23505') {
-            return true;
+            return $namesActiveIndex || $namesThisTable;
         }
         // SQLite
         if (str_contains($msg, 'unique constraint') || str_contains($msg, 'unique index')) {
-            return true;
+            return $namesActiveIndex || $namesThisTable;
         }
 
         return false;
